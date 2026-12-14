@@ -660,11 +660,20 @@ function AssistantMessage({ message }: { message: Message }) {
               <div key={source.id} className="rounded-lg border border-border bg-muted/40 px-3 py-2">
                 <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
                   <span className="font-medium text-foreground">
-                    [{source.id}] {source.file_name ?? 'Document'}
+                    [{source.id}] {source.kind === 'figure' && 'Image in '}
+                    {source.file_name ?? 'Document'}
                     {source.page != null && `, page ${source.page}`}
                   </span>
                   {source.score != null && <span className="font-mono">{source.score.toFixed(2)}</span>}
                 </div>
+                {source.image && (
+                  // eslint-disable-next-line @next/next/no-img-element -- data URL thumbnail
+                  <img
+                    src={source.image}
+                    alt={`Image from ${source.file_name ?? 'the document'}${source.page != null ? `, page ${source.page}` : ''}`}
+                    className="mb-2 max-h-48 rounded-md border border-border object-contain"
+                  />
+                )}
                 <p className="whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">{source.text}</p>
               </div>
             ))}

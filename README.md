@@ -4,6 +4,11 @@ Chat with your documents. Upload PDFs, Office files, text or images; they're
 parsed with LlamaParse, embedded locally with FastEmbed (`bge-small-en-v1.5`),
 stored in Qdrant, and answered by Groq-hosted models with numbered citations.
 
+**Multimodal:** images, charts and figures (uploaded directly or embedded in
+PDFs) are described by a Groq vision model (`VISION_MODEL`, default
+`qwen/qwen3.8-27b`). The descriptions are indexed next to the page text, so
+questions about a chart find it, and the answer shows the image as a source.
+
 - **Backend:** FastAPI (`backend/`)
 - **Frontend:** Next.js + React + Tailwind (`frontend/`)
 - **Vector DB:** Qdrant (server, Qdrant Cloud, or embedded)
@@ -13,7 +18,8 @@ stored in Qdrant, and answered by Groq-hosted models with numbered citations.
 ```
 Browser ──▶ POST /api/session        device id + signed token (stored in localStorage)
         ──▶ POST /api/upload         validate, save, return job id (202)
-              └─ background job      LlamaParse → chunk → embed → Qdrant (payload: device_id, kb_doc_id)
+              └─ background job      LlamaParse pages + figures → vision descriptions
+                                     → markdown chunking → embed → Qdrant (payload: device_id, kb_doc_id)
         ──▶ GET  /api/upload/{id}    poll job status
         ──▶ POST /api/chat/stream    (or /api/chat) retrieve top-k chunks for this device only
                                      → drop chunks under the similarity cutoff
@@ -95,8 +101,9 @@ CI runs the same checks on every push and pull request
 ## Repository layout
 
 ```
-backend/    FastAPI app: main.py (routes), rag.py (prompting/retrieval),
-            store.py (Qdrant), db.py (SQLite), security.py (sessions, limits, uploads)
+backend/    FastAPI app: main.py (routes), rag.py (prompting/retrieval), ingest.py (parsing),
+            vision.py (image descriptions), store.py (Qdrant), db.py (SQLite),
+            security.py (sessions, limits, uploads)
 frontend/   Next.js app: app/page.tsx, components/nexus-dashboard.tsx, lib/api.ts
 legacy/     The original Streamlit prototype and scripts (not used)
 ```

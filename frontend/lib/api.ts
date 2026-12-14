@@ -14,6 +14,10 @@ export interface Source {
   score: number | null;
   file_name: string | null;
   page: number | null;
+  doc_id?: string | null;
+  kind?: "text" | "figure";
+  /** Thumbnail data URL when the source is an image or chart. */
+  image?: string | null;
 }
 
 export interface HistoryTurn {

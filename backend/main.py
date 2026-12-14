@@ -23,8 +23,8 @@ from fastembed import TextEmbedding
 from llama_index.core import Settings, StorageContext, VectorStoreIndex
 from llama_index.core.embeddings import BaseEmbedding
 from llama_index.core.llms import ChatMessage, ChatResponse, MessageRole
+from llama_index.core.schema import Document as LlamaDocument
 from llama_index.vector_stores.qdrant import QdrantVectorStore
-from llama_parse import LlamaParse
 from pydantic import BaseModel, Field, PrivateAttr
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
@@ -36,8 +36,10 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 
 # Security settings read the environment, so import them after load_dotenv.
 import db  # noqa: E402
+import ingest  # noqa: E402
 import rag  # noqa: E402
 import store  # noqa: E402
+import vision  # noqa: E402
 from security import (  # noqa: E402
     DEVICE_ID_HEADER,
     DEVICE_TOKEN_HEADER,
@@ -299,6 +301,9 @@ def _prepare(body: ChatRequest, model_id: str, device_id: str):
         query = rag.retrieval_query(body.message, history)
         nodes = _retrieve(device_id, query)
         context = rag.build_context(rag.select_nodes(nodes, query))
+        thumbnails = app_db.figure_thumbnails(device_id, [s.figure_id for s in context.sources if s.figure_id])
+        for source in context.sources:
+            source.image = thumbnails.get(source.figure_id or "")
         if not context.sources:
             logger.info("No chunk passed the similarity cutoff (top=%s)", _top_score(nodes))
             return _canned(rag.NOT_FOUND_MESSAGE)
@@ -479,8 +484,9 @@ def _sha256(path: str) -> str:
 
 def _index_documents(device_id: str, doc_id: str, file_name: str, documents) -> int:
     """Chunk, embed and store documents for one device. Returns the chunk count."""
-    private_keys = [store.DEVICE_KEY, store.DOC_KEY]
-    # LlamaParse returns one document per page, in order.
+    # Internal ids shouldn't influence embeddings or reach the prompt.
+    private_keys = [store.DEVICE_KEY, store.DOC_KEY, "figure_id", "content_type"]
+    # Pages normally carry their number from the parser; fall back to order.
     paged = len(documents) > 1
     for number, doc in enumerate(documents, start=1):
         doc.metadata.update({store.DEVICE_KEY: device_id, store.DOC_KEY: doc_id, "file_name": file_name})
@@ -494,28 +500,63 @@ def _index_documents(device_id: str, doc_id: str, file_name: str, documents) -> 
     return len(nodes)
 
 
-async def _process_upload(job_id: str, device_id: str, file_name: str, sha256: str, path: str) -> None:
+async def _describe_figures(device_id: str, doc_id: str, figures: list[ingest.Figure]) -> tuple[list, int]:
+    """Describe figures with the vision model. Returns (Documents to index, tokens used)."""
+    documents, tokens = [], 0
+    for figure in figures:
+        if app_db.used(device_id) + tokens >= settings.device_token_limit:
+            logger.info("Token budget reached; skipping remaining figures")
+            break
+        try:
+            description = await run_in_threadpool(vision.describe, figure.data)
+            thumbnail = await run_in_threadpool(vision.thumbnail_data_url, figure.data)
+        except Exception:
+            logger.warning("Could not describe figure %s", figure.name, exc_info=True)
+            continue
+        tokens += description.tokens
+        if not description.text:
+            continue
+        figure_id = uuid.uuid4().hex
+        app_db.add_figure(device_id, figure_id, doc_id, figure.page, thumbnail)
+        documents.append(
+            LlamaDocument(
+                text=f"Image on page {figure.page}: {description.text}",
+                metadata={"page": figure.page, "content_type": "figure", "figure_id": figure_id},
+            )
+        )
+    return documents, tokens
+
+
+async def _process_upload(job_id: str, device_id: str, file_name: str, sha256: str, path: str, suffix: str) -> None:
     doc_id = uuid.uuid4().hex
     try:
         app_db.update_job(job_id, "processing")
         try:
-            documents = await LlamaParse(result_type="markdown").aload_data(path)
+            parsed = await ingest.parse_document(path, suffix)
         except Exception:
             logger.exception("Parsing failed job=%s", job_id)
             app_db.update_job(job_id, "failed", "We couldn't read that document. Please check the file and try again.")
             return
-        if not documents or not any(d.text.strip() for d in documents):
+
+        figure_docs, vision_tokens = await _describe_figures(device_id, doc_id, parsed.figures)
+        if vision_tokens:
+            app_db.add(device_id, vision_tokens)
+        documents = [d for d in parsed.pages if d.text.strip()] + figure_docs
+        if not documents:
             app_db.update_job(job_id, "failed", "We couldn't find any readable content in that document.")
             return
         chunks = await run_in_threadpool(_index_documents, device_id, doc_id, file_name, documents)
         app_db.add_document(device_id, doc_id, file_name, sha256, chunks)
         app_db.update_job(job_id, "done", doc_id=doc_id)
-        logger.info("Indexed upload job=%s chunks=%s", job_id, chunks)
+        logger.info(
+            "Indexed upload job=%s chunks=%s figures=%s vision_tokens=%s", job_id, chunks, len(figure_docs), vision_tokens
+        )
     except Exception:
         logger.exception("Indexing failed job=%s", job_id)
         # Don't leave half-indexed chunks behind.
         with contextlib.suppress(Exception):
             await run_in_threadpool(store.delete_points, qdrant_client, device_id, doc_id)
+            app_db.delete_document(device_id, doc_id)
         app_db.update_job(job_id, "failed", "Something went wrong while indexing. Please try again.")
     finally:
         with contextlib.suppress(OSError):
@@ -567,7 +608,7 @@ async def upload(
         )
 
     job_id = app_db.create_job(device_id, safe_name)
-    task = asyncio.create_task(_process_upload(job_id, device_id, safe_name, sha256, temp_file_path))
+    task = asyncio.create_task(_process_upload(job_id, device_id, safe_name, sha256, temp_file_path, suffix))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
     logger.info("Queued upload request_id=%s job=%s bytes=%s type=%s", _request_id(request), job_id, size, suffix)
