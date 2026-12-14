@@ -15,10 +15,10 @@ Browser ──▶ POST /api/session        device id + signed token (stored in l
         ──▶ POST /api/upload         validate, save, return job id (202)
               └─ background job      LlamaParse → chunk → embed → Qdrant (payload: device_id, kb_doc_id)
         ──▶ GET  /api/upload/{id}    poll job status
-        ──▶ POST /api/chat           retrieve top-k chunks for this device only
+        ──▶ POST /api/chat/stream    (or /api/chat) retrieve top-k chunks for this device only
                                      → drop chunks under the similarity cutoff
                                      → one Groq call with numbered excerpts + recent history
-                                     → answer, sources, token usage
+                                     → answer streamed as SSE, then sources and token usage
         ──▶ GET  /api/documents, DELETE /api/documents/{id}, POST /api/clear
 ```
 
