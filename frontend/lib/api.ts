@@ -30,9 +30,24 @@ export interface ChatResponse {
   token_limit?: number;
 }
 
-export interface UploadResponse {
-  status: string;
+export interface IndexedDocument {
+  doc_id: string;
+  file_name: string;
+  chunks: number;
+  created_at: number;
+}
+
+export interface UploadJob {
+  job_id: string;
+  status: "queued" | "processing" | "done" | "failed";
   filename: string;
+  detail: string | null;
+  document: IndexedDocument | null;
+}
+
+export interface UploadResult {
+  status: "done" | "duplicate";
+  document: IndexedDocument;
 }
 
 export interface ClearResponse {
@@ -147,11 +162,44 @@ export async function sendChatMessage(
   return response.json();
 }
 
-export async function uploadDocument(file: File): Promise<UploadResponse> {
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Upload a file and wait until it's parsed and indexed. The server answers
+ * right away with a job id; parsing runs in the background and we poll it.
+ */
+export async function uploadDocument(
+  file: File,
+  onStatus?: (status: UploadJob["status"]) => void
+): Promise<UploadResult> {
   const formData = new FormData();
   formData.append("file", file);
   const response = await deviceFetch("/api/upload", { method: "POST", body: formData });
-  return response.json();
+  const body = await response.json();
+  if (body.status === "duplicate") return { status: "duplicate", document: body.document };
+
+  const jobId: string = body.job_id;
+  onStatus?.("queued");
+  const deadline = Date.now() + 10 * 60 * 1000;
+  let delay = 1000;
+  while (Date.now() < deadline) {
+    await sleep(delay);
+    delay = Math.min(delay * 1.5, 5000);
+    const job: UploadJob = await (await deviceFetch(`/api/upload/${jobId}`, { method: "GET" })).json();
+    onStatus?.(job.status);
+    if (job.status === "done" && job.document) return { status: "done", document: job.document };
+    if (job.status === "failed") throw new ApiError(job.detail ?? "Upload failed.", 422);
+  }
+  throw new ApiError("Processing is taking too long. Please try again later.", 504);
+}
+
+export async function listDocuments(): Promise<IndexedDocument[]> {
+  const response = await deviceFetch("/api/documents", { method: "GET" });
+  return (await response.json()).documents;
+}
+
+export async function deleteDocument(docId: string): Promise<void> {
+  await deviceFetch(`/api/documents/${encodeURIComponent(docId)}`, { method: "DELETE" });
 }
 
 export async function clearKnowledgeBase(): Promise<ClearResponse> {
