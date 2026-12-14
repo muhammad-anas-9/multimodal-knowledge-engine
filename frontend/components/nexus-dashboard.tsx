@@ -28,6 +28,8 @@ interface Message {
 }
 
 const PORTFOLIO_LIMIT = 50000
+// Keep in sync with ALLOWED_UPLOAD_EXTENSIONS on the backend.
+const UPLOAD_ACCEPT = '.pdf,.docx,.pptx,.xlsx,.csv,.txt,.md,.html,.png,.jpg,.jpeg,.webp'
 const MODEL_OPTIONS = [
   { id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B (Reasoning)', dot: 'bg-green-500' },
   { id: 'qwen/qwen3.8-27b', label: 'Qwen 3.8 27B', dot: 'bg-amber-500' },
@@ -68,6 +70,7 @@ export function Sidebar({
   const [uploading, setUploading] = useState(false)
   const [clearing, setClearing] = useState(false)
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null)
+  const [uploadError, setUploadError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const usagePercentage = currentDeviceTokens / PORTFOLIO_LIMIT
 
@@ -77,10 +80,12 @@ export function Sidebar({
       if (!deviceId) {
         throw new Error('Missing device ID. Refresh and try again.')
       }
-      await uploadDocument(file, deviceId)
-      setUploadedFileName(file.name)
+      setUploadError(null)
+      const result = await uploadDocument(file)
+      setUploadedFileName(result.filename)
     } catch (error) {
       console.error('Upload failed:', error)
+      setUploadError(error instanceof Error ? error.message : 'Upload failed. Please try again.')
     } finally {
       setUploading(false)
       if (fileInputRef.current) {
@@ -95,12 +100,14 @@ export function Sidebar({
       if (!deviceId) {
         throw new Error('Missing device ID. Refresh and try again.')
       }
-      await clearKnowledgeBase(deviceId)
+      setUploadError(null)
+      await clearKnowledgeBase()
       localStorage.removeItem('chat_history')
       setUploadedFileName(null)
       onKnowledgeBaseCleared()
     } catch (error) {
       console.error('Clear failed:', error)
+      setUploadError(error instanceof Error ? error.message : 'Could not clear the knowledge base.')
     } finally {
       setClearing(false)
     }
@@ -177,6 +184,7 @@ export function Sidebar({
           <input
             ref={fileInputRef}
             type="file"
+            accept={UPLOAD_ACCEPT}
             onChange={handleFileInputChange}
             className="hidden"
           />
@@ -195,9 +203,14 @@ export function Sidebar({
               {uploading ? 'Uploading...' : uploadedFileName ?? 'Upload Document'}
             </p>
             <p className="mt-1 text-xs text-muted-foreground">
-              {uploadedFileName ? 'Document indexed and ready for RAG' : 'Any file format'}
+              {uploadedFileName ? 'Document indexed and ready for RAG' : 'PDF, Office, text or image, up to 20 MB'}
             </p>
           </div>
+          {uploadError && (
+            <p role="alert" className="text-xs text-destructive">
+              {uploadError}
+            </p>
+          )}
         </div>
 
         {/* Clear Button */}
@@ -288,10 +301,9 @@ export function ChatArea({
     setMessages([])
   }, [resetSignal])
 
-  const saveTokens = (tokens: number) => {
-    const newTotal = currentDeviceTokens + tokens
-    setCurrentDeviceTokens(newTotal)
-    localStorage.setItem('deviceTokens', newTotal.toString())
+  const saveTokens = (tokensThisTurn: number, serverTotal?: number) => {
+    // The server is the source of truth for usage; fall back to adding locally.
+    setCurrentDeviceTokens((prev) => serverTotal ?? prev + tokensThisTurn)
   }
 
   const handleSendMessage = async (e?: { preventDefault?: () => void; key?: string }) => {
@@ -321,30 +333,20 @@ export function ChatArea({
     }])
 
     try {
-      const response = await sendChatMessage(
-        userMessage,
-        selectedModel,
-        ragEnabled,
-        currentDeviceTokens,
-        deviceId
-      )
+      const response = await sendChatMessage(userMessage, selectedModel, ragEnabled)
 
       const messageId = Date.now().toString()
       setMessages((prev) => [...prev, {
         id: messageId,
         role: 'assistant',
         content: response.text,
-        thoughtProcess: response.thought_process,
+        thoughtProcess: response.thought_process ?? undefined,
       }])
 
-      saveTokens(response.tokens_used_this_turn)
+      saveTokens(response.tokens_used_this_turn, response.tokens_used_total)
     } catch (err: unknown) {
-      const errorMsg = String((err as { message?: string })?.message || err)
-      if (errorMsg.includes('429') || errorMsg.toLowerCase().includes('rate limit')) {
-        setError('⚠️ Backend API limit reached! The provider is at capacity. Try a different model.')
-      } else {
-        setError(`Error: ${errorMsg}`)
-      }
+      const errorMsg = err instanceof Error ? err.message : 'Something went wrong. Please try again.'
+      setError(`⚠️ ${errorMsg}`)
     } finally {
       setLoading(false)
       requestAnimationFrame(() => {
