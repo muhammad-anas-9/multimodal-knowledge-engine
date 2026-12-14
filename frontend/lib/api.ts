@@ -8,9 +8,23 @@ export interface DeviceSession {
   deviceToken: string;
 }
 
+export interface Source {
+  id: number;
+  text: string;
+  score: number | null;
+  file_name: string | null;
+  page: number | null;
+}
+
+export interface HistoryTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
 export interface ChatResponse {
   text: string;
   thought_process?: string | null;
+  sources?: Source[];
   tokens_used_this_turn: number;
   tokens_used_total?: number;
   token_limit?: number;
@@ -122,12 +136,13 @@ async function deviceFetch(path: string, init: RequestInit = {}, retry = true): 
 export async function sendChatMessage(
   message: string,
   modelId: string,
-  useRag: boolean
+  useRag: boolean,
+  history: HistoryTurn[] = []
 ): Promise<ChatResponse> {
   const response = await deviceFetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, model_id: modelId, use_rag: useRag }),
+    body: JSON.stringify({ message, model_id: modelId, use_rag: useRag, history }),
   });
   return response.json();
 }

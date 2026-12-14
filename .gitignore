@@ -9,3 +9,12 @@ __pycache__/
 venv/
 
 qdrant_data/
+
+# Added with the review fixes
+node_modules/
+.next/
+.pytest_cache/
+.ruff_cache/
+*.tsbuildinfo
+data/
+qdrant_storage/

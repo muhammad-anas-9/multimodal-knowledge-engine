@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction } from 'react'
-import { Brain, CheckCircle2, ChevronDown, ChevronUp, UploadCloud, Trash2, Sparkles, Send, Loader2 } from 'lucide-react'
+import { Brain, CheckCircle2, ChevronDown, ChevronUp, FileText, UploadCloud, Trash2, Sparkles, Send, Loader2 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
@@ -18,13 +18,24 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
-import { sendChatMessage, uploadDocument, clearKnowledgeBase } from '@/lib/api'
+import { sendChatMessage, uploadDocument, clearKnowledgeBase, type HistoryTurn, type Source } from '@/lib/api'
 
 interface Message {
   id: string
   role: 'user' | 'assistant'
   content: string
   thoughtProcess?: string
+  sources?: Source[]
+}
+
+// How many earlier messages to send so follow-up questions have context.
+// The server trims this further to its own budget.
+const HISTORY_MESSAGES = 6
+
+function newId() {
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
 const PORTFOLIO_LIMIT = 50000
@@ -264,7 +275,6 @@ export function ChatArea({
 }: ChatAreaProps) {
   const [messages, setMessages] = useState<Message[]>([])
   const [inputValue, setInputValue] = useState('')
-  const [thoughtsOpen, setThoughtsOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const messagesEndRef = useRef<HTMLDivElement>(null)
@@ -322,25 +332,28 @@ export function ChatArea({
     }
 
     const userMessage = inputValue.trim()
+    const history: HistoryTurn[] = messages
+      .slice(-HISTORY_MESSAGES)
+      .map((m) => ({ role: m.role, content: m.content }))
     setInputValue('')
     setError(null)
     setLoading(true)
 
     setMessages((prev) => [...prev, {
-      id: Date.now().toString(),
+      id: newId(),
       role: 'user',
       content: userMessage,
     }])
 
     try {
-      const response = await sendChatMessage(userMessage, selectedModel, ragEnabled)
+      const response = await sendChatMessage(userMessage, selectedModel, ragEnabled, history)
 
-      const messageId = Date.now().toString()
       setMessages((prev) => [...prev, {
-        id: messageId,
+        id: newId(),
         role: 'assistant',
         content: response.text,
         thoughtProcess: response.thought_process ?? undefined,
+        sources: response.sources ?? [],
       }])
 
       saveTokens(response.tokens_used_this_turn, response.tokens_used_total)
@@ -401,35 +414,7 @@ export function ChatArea({
                   </div>
                 </div>
               ) : (
-                <div className="max-w-2xl space-y-3">
-                  {msg.thoughtProcess && (
-                    <Collapsible open={thoughtsOpen} onOpenChange={setThoughtsOpen}>
-                      <CollapsibleTrigger asChild>
-                        <button className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-muted">
-                          <Brain className="size-4" />
-                          AI Thought Process
-                          {thoughtsOpen ? (
-                            <ChevronUp className="size-4" />
-                          ) : (
-                            <ChevronDown className="size-4" />
-                          )}
-                        </button>
-                      </CollapsibleTrigger>
-                      <CollapsibleContent className="mt-2">
-                        <div className="rounded-lg border border-border bg-muted/50 px-4 py-3">
-                          <p className="font-mono text-xs text-muted-foreground leading-relaxed whitespace-pre-wrap">
-                            {msg.thoughtProcess}
-                          </p>
-                        </div>
-                      </CollapsibleContent>
-                    </Collapsible>
-                  )}
-                  <div className="rounded-2xl rounded-bl-md border border-border bg-card px-4 py-3">
-                    <div className="prose prose-invert text-sm leading-relaxed text-card-foreground">
-                      <ReactMarkdown>{msg.content}</ReactMarkdown>
-                    </div>
-                  </div>
-                </div>
+                <AssistantMessage message={msg} />
               )}
             </div>
           ))}
@@ -496,5 +481,66 @@ export function ChatArea({
         </div>
       </div>
     </main>
+  )
+}
+
+
+function AssistantMessage({ message }: { message: Message }) {
+  // Each message keeps its own open/closed state.
+  const [thoughtsOpen, setThoughtsOpen] = useState(false)
+  const [sourcesOpen, setSourcesOpen] = useState(false)
+  const sources = message.sources ?? []
+
+  return (
+    <div className="max-w-2xl space-y-3">
+      {message.thoughtProcess && (
+        <Collapsible open={thoughtsOpen} onOpenChange={setThoughtsOpen}>
+          <CollapsibleTrigger asChild>
+            <button className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-muted">
+              <Brain className="size-4" />
+              AI Thought Process
+              {thoughtsOpen ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+            </button>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="mt-2">
+            <div className="rounded-lg border border-border bg-muted/50 px-4 py-3">
+              <p className="font-mono text-xs text-muted-foreground leading-relaxed whitespace-pre-wrap">
+                {message.thoughtProcess}
+              </p>
+            </div>
+          </CollapsibleContent>
+        </Collapsible>
+      )}
+      <div className="rounded-2xl rounded-bl-md border border-border bg-card px-4 py-3">
+        <div className="prose prose-invert text-sm leading-relaxed text-card-foreground">
+          <ReactMarkdown>{message.content}</ReactMarkdown>
+        </div>
+      </div>
+      {sources.length > 0 && (
+        <Collapsible open={sourcesOpen} onOpenChange={setSourcesOpen}>
+          <CollapsibleTrigger asChild>
+            <button className="flex items-center gap-2 rounded-lg px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted">
+              <FileText className="size-3.5" />
+              {sources.length} source{sources.length === 1 ? '' : 's'}
+              {sourcesOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+            </button>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="mt-2 space-y-2">
+            {sources.map((source) => (
+              <div key={source.id} className="rounded-lg border border-border bg-muted/40 px-3 py-2">
+                <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <span className="font-medium text-foreground">
+                    [{source.id}] {source.file_name ?? 'Document'}
+                    {source.page != null && `, page ${source.page}`}
+                  </span>
+                  {source.score != null && <span className="font-mono">{source.score.toFixed(2)}</span>}
+                </div>
+                <p className="whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">{source.text}</p>
+              </div>
+            ))}
+          </CollapsibleContent>
+        </Collapsible>
+      )}
+    </div>
   )
 }

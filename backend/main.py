@@ -1,26 +1,23 @@
 import logging
 import os
-import re
 import warnings
 import tempfile
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Literal
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", module="pydantic")
 
-import tiktoken
 from dotenv import load_dotenv
 from fastembed import TextEmbedding
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from llama_index.core import Settings, StorageContext, VectorStoreIndex
 from llama_index.core.embeddings import BaseEmbedding
-from llama_index.core.llms import ChatMessage, MessageRole
-from llama_index.llms.groq import Groq
 from llama_index.vector_stores.qdrant import QdrantVectorStore
 from llama_parse import LlamaParse
 from pydantic import BaseModel, Field, PrivateAttr
@@ -49,6 +46,7 @@ from security import (  # noqa: E402
     validate_model,
     validate_upload_name,
 )
+import rag  # noqa: E402
 
 try:  # Groq's LlamaIndex client is built on the OpenAI SDK.
     import openai
@@ -161,7 +159,6 @@ def _llm_error_to_http(exc: Exception) -> HTTPException:
 
 
 qdrant_client = QdrantClient(location=":memory:")
-tokenizer = tiktoken.encoding_for_model("gpt-3.5-turbo").encode
 
 class LocalFastEmbedEmbedding(BaseEmbedding):
     _model: TextEmbedding = PrivateAttr()
@@ -183,30 +180,61 @@ class LocalFastEmbedEmbedding(BaseEmbedding):
         return [vec.tolist() for vec in self._model.passage_embed(texts)]
 
 
-Settings.embed_model = LocalFastEmbedEmbedding(model_name="BAAI/bge-small-en-v1.5")
+embed_model = LocalFastEmbedEmbedding(model_name="BAAI/bge-small-en-v1.5")
+# Only the embedding model is global (it's read-only). LLMs are per request.
+Settings.embed_model = embed_model
+
+class HistoryItem(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=settings.max_message_chars * 4)
+
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=settings.max_message_chars)
     model_id: str = Field(max_length=100)
     use_rag: bool = True
+    # Earlier turns of the conversation, oldest first. The server trims it.
+    history: List[HistoryItem] = Field(default_factory=list, max_length=40)
 
 
-def parse_thought_process(text: str):
-    match = re.search(r"<think>(.*?)</think>", text, flags=re.DOTALL)
-    if match:
-        thought_process = match.group(1).strip()
-        clean_text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-        return thought_process, clean_text
-    return None, text
+def _index_for(collection_name: str) -> VectorStoreIndex:
+    vector_store = QdrantVectorStore(client=qdrant_client, collection_name=collection_name)
+    return VectorStoreIndex.from_vector_store(vector_store=vector_store, embed_model=embed_model)
 
 
-def get_query_engine(collection_name: str):
-    vector_store = QdrantVectorStore(
-        client=qdrant_client,
-        collection_name=collection_name,
+def _retrieve(collection_name: str, query: str):
+    retriever = _index_for(collection_name).as_retriever(similarity_top_k=rag.RAG_TOP_K)
+    return retriever.retrieve(query)
+
+
+def _answer(body: ChatRequest, model_id: str, collection: str) -> dict:
+    """Blocking RAG/chat work. Runs in a worker thread, never on the event loop."""
+    history = rag.trim_history([rag.Turn(h.role, h.content) for h in body.history])
+    context = None
+    if body.use_rag:
+        if not qdrant_client.collection_exists(collection):
+            return _canned(rag.EMPTY_KB_MESSAGE)
+        nodes = _retrieve(collection, rag.retrieval_query(body.message, history))
+        context = rag.build_context(nodes)
+        if not context.sources:
+            logger.info("No chunk passed the similarity cutoff (top=%s)", _top_score(nodes))
+            return _canned(rag.NOT_FOUND_MESSAGE)
+        logger.info("Retrieved %s chunks, scores=%s", len(context.sources), [s.score for s in context.sources])
+
+    messages = rag.build_messages(
+        rag.build_system_prompt(model_id, body.use_rag), history, body.message, context
     )
-    index = VectorStoreIndex.from_vector_store(vector_store=vector_store)
-    return index.as_query_engine(similarity_top_k=5)
+    response = rag.get_llm(model_id).chat(messages)
+    return rag.finalize(response, messages, context.sources if context else []).as_dict()
+
+
+def _canned(text: str) -> dict:
+    return {"text": text, "thought_process": None, "tokens_used_this_turn": 0, "sources": []}
+
+
+def _top_score(nodes) -> float | None:
+    scores = [n.score for n in nodes if getattr(n, "score", None) is not None]
+    return round(max(scores), 4) if scores else None
 
 
 @app.get("/health")
@@ -243,51 +271,7 @@ async def chat(request: Request, body: ChatRequest, device_id: str = Depends(req
     collection = collection_name_for(device_id)
 
     try:
-        custom_system_prompt = (
-            f"You are the 'Multimodal RAG Assistant', a powerful AI software application developed and engineered by Anas. "
-            f"Your underlying foundation AI model is currently {model_id}. "
-            f"CRITICAL INSTRUCTIONS: "
-            f"1. If a user asks 'Who built this app?', 'Who created you?', or 'Who is your developer?', you must answer that the application was built by Anas. "
-            f"2. If a user asks 'What model are you?', 'Are you Llama?', or 'Are you Qwen?', you must truthfully state that your underlying model is {model_id}, but you are running inside the Multimodal RAG Assistant built by Anas."
-        )
-        Settings.llm = Groq(model=model_id, system_prompt=custom_system_prompt)
-
-        if body.use_rag:
-            if not qdrant_client.collection_exists(collection):
-                return {
-                    "text": "The Knowledge Base is currently empty. Please upload a document first, or turn off RAG mode to chat normally.",
-                    "thought_process": "",
-                    "tokens_used_this_turn": 0,
-                }
-
-            query_engine = get_query_engine(collection)
-            try:
-                rag_context = query_engine.query(body.message)
-                rag_text = str(rag_context)
-            except Exception as e:
-                if "No indexed document" in str(e):
-                    return {
-                        "text": "The Knowledge Base is currently empty. Please upload a document first, or turn off RAG mode to chat normally.",
-                        "thought_process": "",
-                        "tokens_used_this_turn": 0,
-                    }
-                raise
-
-            messages = [
-                ChatMessage(role=MessageRole.SYSTEM, content=custom_system_prompt),
-                ChatMessage(role=MessageRole.USER, content=f"Based on this context:\n{rag_text}\n\nAnswer the user's question: {body.message}")
-            ]
-            raw_response = Settings.llm.chat(messages)
-            response_text = str(raw_response)
-        else:
-            messages = [
-                ChatMessage(role=MessageRole.SYSTEM, content=custom_system_prompt),
-                ChatMessage(role=MessageRole.USER, content=body.message)
-            ]
-            raw_response = Settings.llm.chat(messages)
-            response_text = str(raw_response)
-
-        raw_text = response_text
+        result = await run_in_threadpool(_answer, body, model_id, collection)
     except HTTPException:
         raise
     except Exception as e:
@@ -296,18 +280,16 @@ async def chat(request: Request, body: ChatRequest, device_id: str = Depends(req
         )
         raise _llm_error_to_http(e) from e
 
-    thought_process, clean_text = parse_thought_process(raw_text)
-    clean_text = re.sub(r"^\s*assistant:\s*", "", clean_text, flags=re.IGNORECASE)
-    tokens_used = len(tokenizer(body.message)) + len(tokenizer(raw_text))
+    tokens_used = result["tokens_used_this_turn"]
     tokens_total = token_ledger.add(device_id, tokens_used)
+    logger.info("Chat ok request_id=%s model=%s tokens=%s", _request_id(request), model_id, tokens_used)
+    return {**result, "tokens_used_total": tokens_total, "token_limit": settings.device_token_limit}
 
-    return {
-        "text": clean_text,
-        "thought_process": thought_process,
-        "tokens_used_this_turn": tokens_used,
-        "tokens_used_total": tokens_total,
-        "token_limit": settings.device_token_limit,
-    }
+
+def _index_documents(collection: str, documents) -> None:
+    vector_store = QdrantVectorStore(client=qdrant_client, collection_name=collection)
+    storage_context = StorageContext.from_defaults(vector_store=vector_store)
+    VectorStoreIndex.from_documents(documents, storage_context=storage_context, embed_model=embed_model)
 
 
 @app.post("/api/upload")
@@ -322,8 +304,8 @@ async def upload(
     safe_name, suffix = validate_upload_name(file.filename)
     collection = collection_name_for(device_id)
 
-    if not qdrant_client.collection_exists(collection):
-        existing = len(qdrant_client.get_collections().collections)
+    if not await run_in_threadpool(qdrant_client.collection_exists, collection):
+        existing = len((await run_in_threadpool(qdrant_client.get_collections)).collections)
         if existing >= settings.max_knowledge_bases:
             logger.warning("Knowledge base cap reached (%s); rejecting new device upload", existing)
             raise HTTPException(
@@ -338,8 +320,7 @@ async def upload(
             size = await save_upload_with_limit(file, suffix, temp_file)
 
         try:
-            parser = LlamaParse(result_type="markdown")
-            documents = parser.load_data(temp_file_path)
+            documents = await LlamaParse(result_type="markdown").aload_data(temp_file_path)
         except Exception as e:
             logger.exception("Parsing failed request_id=%s file_type=%s", _request_id(request), suffix)
             raise HTTPException(
@@ -353,12 +334,9 @@ async def upload(
                 detail="We couldn't find any readable content in that document.",
             )
 
-        vector_store = QdrantVectorStore(
-            client=qdrant_client,
-            collection_name=collection,
-        )
-        storage_context = StorageContext.from_defaults(vector_store=vector_store)
-        VectorStoreIndex.from_documents(documents, storage_context=storage_context)
+        for doc in documents:
+            doc.metadata["file_name"] = safe_name
+        await run_in_threadpool(_index_documents, collection, documents)
         logger.info("Indexed upload request_id=%s bytes=%s type=%s", _request_id(request), size, suffix)
     finally:
         await file.close()
@@ -372,6 +350,6 @@ async def upload(
 @limiter.limit(settings.rate_limit_clear, key_func=device_rate_key)
 async def clear(request: Request, device_id: str = Depends(require_device)):
     collection = collection_name_for(device_id)
-    if qdrant_client.collection_exists(collection):
-        qdrant_client.delete_collection(collection_name=collection)
+    if await run_in_threadpool(qdrant_client.collection_exists, collection):
+        await run_in_threadpool(qdrant_client.delete_collection, collection_name=collection)
     return {"status": "cleared"}
