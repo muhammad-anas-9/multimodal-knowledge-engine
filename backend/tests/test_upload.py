@@ -1,19 +1,58 @@
+import io
 import time
+from types import SimpleNamespace
 
-from llama_index.core.schema import Document
+import pytest
+from PIL import Image
+
+import ingest
+import vision
+
+
+def png_bytes(size=(300, 200), color=(200, 30, 30)) -> bytes:
+    out = io.BytesIO()
+    Image.new("RGB", size, color).save(out, format="PNG")
+    return out.getvalue()
+
+
+class FakeResult:
+    """Stand-in for LlamaParse's JobResult."""
+
+    def __init__(self, pages, images=None):
+        self.pages = pages
+        self.images = images or {}
+
+    async def aget_image_data(self, name):
+        return self.images[name]
+
+
+def page(number, md, images=()):
+    return SimpleNamespace(
+        page=number,
+        md=md,
+        text=md,
+        images=[SimpleNamespace(name=n, original_width=w, original_height=h) for n, w, h in images],
+    )
 
 
 class FakeParser:
-    def __init__(self, **_):
-        pass
+    result = FakeResult([page(1, "Quarterly revenue grew 12 percent.")])
 
-    async def aload_data(self, path):
-        return [Document(text="Quarterly revenue grew 12 percent.")]
+    async def aparse(self, path):
+        return self.result
 
 
-class BrokenParser(FakeParser):
-    async def aload_data(self, path):
+class BrokenParser:
+    async def aparse(self, path):
         raise RuntimeError("upstream exploded with secret details")
+
+
+@pytest.fixture(autouse=True)
+def fake_parser(app_module, monkeypatch):
+    monkeypatch.setattr(ingest, "make_parser", lambda: FakeParser())
+    monkeypatch.setattr(
+        vision, "describe", lambda data: vision.ImageDescription("A bar chart of revenue: 2023 is 10, 2024 is 12.", 2100)
+    )
 
 
 def _wait(client, headers, job_id, timeout=10):
@@ -31,7 +70,6 @@ def _upload(client, headers, name="report.pdf", data=b"%PDF-1.4 fake"):
 
 
 def test_upload_runs_in_background_and_lists_document(client, session, app_module, monkeypatch):
-    monkeypatch.setattr(app_module, "LlamaParse", FakeParser)
     r = _upload(client, session)
     assert r.status_code == 202, r.text
     job = _wait(client, session, r.json()["job_id"])
@@ -44,7 +82,6 @@ def test_upload_runs_in_background_and_lists_document(client, session, app_modul
 
 
 def test_duplicate_upload_is_not_indexed_twice(client, session, app_module, monkeypatch):
-    monkeypatch.setattr(app_module, "LlamaParse", FakeParser)
     _wait(client, session, _upload(client, session).json()["job_id"])
     r = _upload(client, session, name="copy.pdf")
     assert r.status_code == 200
@@ -55,7 +92,6 @@ def test_duplicate_upload_is_not_indexed_twice(client, session, app_module, monk
 def test_delete_document_removes_its_chunks(client, session, app_module, monkeypatch):
     import store
 
-    monkeypatch.setattr(app_module, "LlamaParse", FakeParser)
     job = _wait(client, session, _upload(client, session).json()["job_id"])
     device_id = session["X-Device-Id"]
     assert store.count_points(app_module.qdrant_client, device_id) > 0
@@ -69,7 +105,6 @@ def test_delete_document_removes_its_chunks(client, session, app_module, monkeyp
 def test_clear_removes_everything_for_this_device_only(client, session, app_module, monkeypatch):
     import store
 
-    monkeypatch.setattr(app_module, "LlamaParse", FakeParser)
     _wait(client, session, _upload(client, session).json()["job_id"])
     other = client.post("/api/session").json()
     other_h = {"X-Device-Id": other["device_id"], "X-Device-Token": other["device_token"]}
@@ -81,14 +116,13 @@ def test_clear_removes_everything_for_this_device_only(client, session, app_modu
 
 
 def test_parse_failure_reports_friendly_error(client, session, app_module, monkeypatch):
-    monkeypatch.setattr(app_module, "LlamaParse", BrokenParser)
+    monkeypatch.setattr(ingest, "make_parser", lambda: BrokenParser())
     job = _wait(client, session, _upload(client, session, data=b"%PDF-1.4 other").json()["job_id"])
     assert job["status"] == "failed"
     assert "secret" not in job["detail"]
 
 
 def test_other_device_cannot_read_job(client, session, app_module, monkeypatch):
-    monkeypatch.setattr(app_module, "LlamaParse", FakeParser)
     job_id = _upload(client, session, data=b"%PDF-1.4 third").json()["job_id"]
     other = client.post("/api/session").json()
     other_h = {"X-Device-Id": other["device_id"], "X-Device-Token": other["device_token"]}
@@ -98,7 +132,6 @@ def test_other_device_cannot_read_job(client, session, app_module, monkeypatch):
 def test_inactive_devices_are_cleaned_up(client, session, app_module, monkeypatch):
     import store
 
-    monkeypatch.setattr(app_module, "LlamaParse", FakeParser)
     _wait(client, session, _upload(client, session, data=b"%PDF-1.4 fourth").json()["job_id"])
     device_id = session["X-Device-Id"]
     app_module.app_db._exec("UPDATE devices SET last_seen = 0 WHERE device_id = ?", (device_id,))
@@ -114,3 +147,68 @@ def test_upload_rejects_disguised_file(client, session):
 def test_upload_rejects_unknown_type(client, session):
     r = client.post("/api/upload", headers=session, files={"file": ("x.exe", b"MZ", "application/octet-stream")})
     assert r.status_code == 415
+
+
+def test_pdf_figures_are_described_indexed_and_shown_as_sources(client, session, app_module, monkeypatch):
+    result = FakeResult(
+        [
+            page(1, "Annual report intro.", images=[("img_p1_1.png", 600, 400), ("page_1.jpg", 1200, 1600)]),
+            page(2, "Staff section.", images=[("img_p2_tiny.png", 32, 32)]),
+        ],
+        images={"img_p1_1.png": png_bytes()},
+    )
+    monkeypatch.setattr(FakeParser, "result", result)
+    job = _wait(client, session, _upload(client, session, data=b"%PDF-1.4 figures").json()["job_id"])
+    assert job["status"] == "done", job
+    # Two text pages plus one figure (the screenshot and the tiny icon are skipped).
+    assert job["document"]["chunks"] == 3
+    # Vision tokens count against the device budget.
+    assert client.get("/api/usage", headers=session).json()["tokens_used"] == 2100
+
+    nodes = app_module._retrieve(session["X-Device-Id"], "bar chart revenue 2024")
+    figure = next(n for n in nodes if n.node.metadata.get("content_type") == "figure")
+    assert figure.node.metadata["page"] == 1
+
+    import rag
+
+    monkeypatch.setattr(rag, "RAG_SIMILARITY_CUTOFF", 0.0)
+    prepared = app_module._prepare(
+        app_module.ChatRequest(message="bar chart revenue 2024", model_id="openai/gpt-oss-20b"),
+        "openai/gpt-oss-20b",
+        session["X-Device-Id"],
+    )
+    messages, sources = prepared
+    figure_sources = [s for s in sources if s.figure_id]
+    assert figure_sources and figure_sources[0].image.startswith("data:image/jpeg;base64,")
+    assert figure_sources[0].as_dict()["kind"] == "figure"
+    assert "image in report.pdf, page 1" in messages[-1].content
+
+
+def test_image_upload_is_described(client, session, monkeypatch):
+    monkeypatch.setattr(FakeParser, "result", FakeResult([page(1, "")]))
+    r = client.post("/api/upload", headers=session, files={"file": ("chart.png", png_bytes(), "image/png")})
+    job = _wait(client, session, r.json()["job_id"])
+    assert job["status"] == "done", job
+    assert job["document"]["chunks"] == 1
+
+
+def test_vision_failure_does_not_fail_upload(client, session, monkeypatch):
+    def boom(data):
+        raise RuntimeError("vision down")
+
+    monkeypatch.setattr(vision, "describe", boom)
+    r = client.post("/api/upload", headers=session, files={"file": ("photo.jpg", _jpeg(), "image/jpeg")})
+    job = _wait(client, session, r.json()["job_id"])
+    # No text and no description: a clear failure, not a crash.
+    assert job["status"] == "done" or "readable content" in job["detail"]
+
+
+def _jpeg():
+    out = io.BytesIO()
+    Image.new("RGB", (200, 200), (0, 0, 255)).save(out, format="JPEG")
+    return out.getvalue()
+
+
+def test_thumbnails_are_small():
+    url = vision.thumbnail_data_url(png_bytes((3000, 2000)))
+    assert url.startswith("data:image/jpeg;base64,") and len(url) < 60_000

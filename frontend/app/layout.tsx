@@ -25,7 +25,7 @@ export default function RootLayout({
     <html lang="en" className="dark bg-background">
       <body className="font-sans antialiased">
         {children}
-        <Toaster position="bottom-right" richColors />
+        <Toaster position="top-right" richColors />
         {process.env.NODE_ENV === 'production' && <Analytics />}
       </body>
     </html>

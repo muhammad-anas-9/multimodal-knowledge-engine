@@ -49,6 +49,15 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_device ON jobs (device_id, created_at);
+CREATE TABLE IF NOT EXISTS figures (
+    device_id  TEXT NOT NULL,
+    figure_id  TEXT NOT NULL,
+    doc_id     TEXT NOT NULL,
+    page       INTEGER,
+    thumbnail  TEXT NOT NULL,          -- small JPEG data URL
+    PRIMARY KEY (device_id, figure_id)
+);
+CREATE INDEX IF NOT EXISTS figures_doc ON figures (device_id, doc_id);
 """
 
 
@@ -173,9 +182,29 @@ class AppDB:
 
     def delete_document(self, device_id: str, doc_id: str) -> None:
         self._exec("DELETE FROM documents WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
+        self._exec("DELETE FROM figures WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
 
     def delete_documents(self, device_id: str) -> None:
         self._exec("DELETE FROM documents WHERE device_id = ?", (device_id,))
+        self._exec("DELETE FROM figures WHERE device_id = ?", (device_id,))
+
+    # -- figures -----------------------------------------------------------
+
+    def add_figure(self, device_id: str, figure_id: str, doc_id: str, page: Optional[int], thumbnail: str) -> None:
+        self._exec(
+            "INSERT OR REPLACE INTO figures (device_id, figure_id, doc_id, page, thumbnail) VALUES (?, ?, ?, ?, ?)",
+            (device_id, figure_id, doc_id, page, thumbnail),
+        )
+
+    def figure_thumbnails(self, device_id: str, figure_ids: list[str]) -> dict[str, str]:
+        if not figure_ids:
+            return {}
+        marks = ",".join("?" for _ in figure_ids)
+        rows = self._all(
+            f"SELECT figure_id, thumbnail FROM figures WHERE device_id = ? AND figure_id IN ({marks})",
+            (device_id, *figure_ids),
+        )
+        return {r["figure_id"]: r["thumbnail"] for r in rows}
 
     # -- upload jobs -------------------------------------------------------
 
