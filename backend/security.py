@@ -156,9 +156,7 @@ def client_ip(request: Request) -> str:
 
 
 def sign_device_id(device_id: str) -> str:
-    return hmac.new(
-        settings.device_token_secret, device_id.encode("utf-8"), hashlib.sha256
-    ).hexdigest()
+    return hmac.new(settings.device_token_secret, device_id.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def issue_device_session() -> dict[str, str]:

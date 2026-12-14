@@ -52,9 +52,7 @@ def test_rag_makes_one_llm_call_and_returns_sources(client, session, app_module,
 def test_rag_with_empty_kb_skips_llm(client, session, monkeypatch):
     llm = FakeLLM()
     _install_llm(monkeypatch, llm)
-    r = client.post(
-        "/api/chat", headers=session, json={"message": "hi", "model_id": "openai/gpt-oss-20b", "use_rag": True}
-    )
+    r = client.post("/api/chat", headers=session, json={"message": "hi", "model_id": "openai/gpt-oss-20b", "use_rag": True})
     assert r.status_code == 200
     assert r.json()["tokens_used_this_turn"] == 0
     assert llm.calls == []
@@ -93,9 +91,7 @@ def test_history_is_sent_to_the_model(client, session, monkeypatch):
 
 def test_think_tags_are_split_out(client, session, monkeypatch):
     _install_llm(monkeypatch, FakeLLM("<think>reasoning here</think>Final answer"))
-    r = client.post(
-        "/api/chat", headers=session, json={"message": "hi", "model_id": "openai/gpt-oss-20b", "use_rag": False}
-    )
+    r = client.post("/api/chat", headers=session, json={"message": "hi", "model_id": "openai/gpt-oss-20b", "use_rag": False})
     body = r.json()
     assert body["text"] == "Final answer"
     assert body["thought_process"] == "reasoning here"

@@ -28,9 +28,7 @@ def connect() -> tuple[QdrantClient, str]:
     path = os.getenv("QDRANT_PATH", "").strip()
     if url == ":memory:" or (not url and not path):
         if not url:
-            logger.warning(
-                "QDRANT_URL is not set: using in-memory Qdrant. All documents are lost on restart."
-            )
+            logger.warning("QDRANT_URL is not set: using in-memory Qdrant. All documents are lost on restart.")
         return QdrantClient(location=":memory:"), "memory"
     if url:
         return QdrantClient(url=url, api_key=os.getenv("QDRANT_API_KEY") or None, timeout=30), "server"
