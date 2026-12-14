@@ -11,3 +11,5 @@ tiktoken
 fastapi
 uvicorn
 duckduckgo-search
+slowapi
+python-multipart

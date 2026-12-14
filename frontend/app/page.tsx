@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import { Sidebar, ChatArea } from '@/components/nexus-dashboard'
+import { getDeviceSession, getUsage } from '@/lib/api'
 
 export default function Home() {
   const [selectedModel, setSelectedModel] = useState('openai/gpt-oss-120b')
@@ -11,25 +12,20 @@ export default function Home() {
   const [deviceId, setDeviceId] = useState('')
 
   useEffect(() => {
-    const saved = localStorage.getItem('deviceTokens')
-    if (saved) {
-      setCurrentDeviceTokens(parseInt(saved, 10))
+    let cancelled = false
+    // The server issues the device id and a signed token, and tracks usage.
+    getDeviceSession()
+      .then((session) => {
+        if (cancelled) return
+        setDeviceId(session.deviceId)
+        return getUsage().then((usage) => {
+          if (!cancelled) setCurrentDeviceTokens(usage.tokens_used)
+        })
+      })
+      .catch((error) => console.error('Could not start a device session:', error))
+    return () => {
+      cancelled = true
     }
-  }, [])
-
-  useEffect(() => {
-    const existingDeviceId = localStorage.getItem('device_id')
-    if (existingDeviceId) {
-      setDeviceId(existingDeviceId)
-      return
-    }
-
-    const generatedDeviceId =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : Math.random().toString(36).substring(2, 15)
-    localStorage.setItem('device_id', generatedDeviceId)
-    setDeviceId(generatedDeviceId)
   }, [])
 
   return (
