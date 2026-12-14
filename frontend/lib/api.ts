@@ -168,6 +168,89 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * Upload a file and wait until it's parsed and indexed. The server answers
  * right away with a job id; parsing runs in the background and we poll it.
  */
+export interface StreamHandlers {
+  onSources?: (sources: Source[]) => void;
+  onThought?: (text: string) => void;
+  onDelta?: (text: string) => void;
+}
+
+/**
+ * Stream a chat answer over server-sent events. Calls the handlers as text
+ * arrives and resolves with the final answer (same shape as sendChatMessage).
+ */
+export async function streamChatMessage(
+  message: string,
+  modelId: string,
+  useRag: boolean,
+  history: HistoryTurn[],
+  handlers: StreamHandlers = {},
+  signal?: AbortSignal
+): Promise<ChatResponse> {
+  const response = await deviceFetch("/api/chat/stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({ message, model_id: modelId, use_rag: useRag, history }),
+    signal,
+  });
+  if (!response.body) throw new ApiError("Streaming isn't supported by this browser.", 0);
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let final: ChatResponse | null = null;
+
+  const handle = (block: string) => {
+    let event = "message";
+    const data: string[] = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+    }
+    if (!data.length) return;
+    const payload = JSON.parse(data.join("\n"));
+    if (event === "sources") handlers.onSources?.(payload);
+    else if (event === "thought") handlers.onThought?.(payload.text);
+    else if (event === "delta") handlers.onDelta?.(payload.text);
+    else if (event === "done") final = payload;
+    else if (event === "error") throw new ApiError(payload.detail, payload.status, payload.request_id);
+  };
+
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let index: number;
+    while ((index = buffer.indexOf("\n\n")) !== -1) {
+      handle(buffer.slice(0, index));
+      buffer = buffer.slice(index + 2);
+    }
+  }
+  if (buffer.trim()) handle(buffer);
+  if (!final) throw new ApiError("The answer was cut off. Please try again.", 0);
+  return final;
+}
+
+export interface ModelsResponse {
+  models: string[];
+  default: string;
+}
+
+export async function getModels(): Promise<ModelsResponse> {
+  const response = await fetch(`${API_BASE}/api/models`);
+  if (!response.ok) throw await toApiError(response);
+  return response.json();
+}
+
+/** True when the API is up and ready to answer. */
+export async function checkReady(): Promise<boolean> {
+  try {
+    const response = await fetch(`${API_BASE}/ready`, { cache: "no-store" });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function uploadDocument(
   file: File,
   onStatus?: (status: UploadJob["status"]) => void

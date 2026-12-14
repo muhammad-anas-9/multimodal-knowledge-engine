@@ -35,6 +35,13 @@ def _int_env(name: str, default: int) -> int:
 
 
 RAG_TOP_K = _int_env("RAG_TOP_K", 5)
+# With a reranker, fetch more candidates and keep the best RAG_TOP_K after reranking.
+RAG_CANDIDATES = _int_env("RAG_CANDIDATES", 20)
+# Optional cross-encoder, e.g. "Xenova/ms-marco-MiniLM-L-6-v2" or "BAAI/bge-reranker-base".
+# Empty disables reranking.
+RERANK_MODEL = os.getenv("RERANK_MODEL", "").strip()
+CHUNK_SIZE = _int_env("CHUNK_SIZE", 800)
+CHUNK_OVERLAP = _int_env("CHUNK_OVERLAP", 80)
 # Cosine similarity cutoff for bge-small. Chunks below it are treated as noise.
 RAG_SIMILARITY_CUTOFF = _float_env("RAG_SIMILARITY_CUTOFF", 0.35)
 HISTORY_MAX_TURNS = _int_env("HISTORY_MAX_TURNS", 6)
@@ -115,8 +122,50 @@ def retrieval_query(message: str, history: Sequence[Turn]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Chunking
+# ---------------------------------------------------------------------------
+
+
+def split_documents(documents: Sequence[Any]) -> list[Any]:
+    """Markdown-aware chunking.
+
+    LlamaParse returns markdown, one document per page. Splitting on headings
+    first keeps sections (and the tables inside them) together; only sections
+    larger than CHUNK_SIZE tokens are split further by sentence.
+    """
+    from llama_index.core.node_parser import MarkdownNodeParser, SentenceSplitter
+
+    sections = MarkdownNodeParser().get_nodes_from_documents(documents)
+    splitter = SentenceSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
+    return [node for node in splitter(sections) if node.get_content().strip()]
+
+
+# ---------------------------------------------------------------------------
 # Retrieval
 # ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def get_reranker():
+    if not RERANK_MODEL:
+        return None
+    from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+    return TextCrossEncoder(model_name=RERANK_MODEL, cache_dir=os.getenv("FASTEMBED_CACHE_PATH") or None)
+
+
+def candidate_count() -> int:
+    return max(RAG_CANDIDATES, RAG_TOP_K) if RERANK_MODEL else RAG_TOP_K
+
+
+def select_nodes(nodes: Sequence[Any], query: str, cutoff: float = RAG_SIMILARITY_CUTOFF) -> list[Any]:
+    """Drop chunks below the similarity cutoff, rerank if enabled, keep the top RAG_TOP_K."""
+    kept = [n for n in nodes if getattr(n, "score", None) is None or n.score >= cutoff]
+    reranker = get_reranker()
+    if reranker is not None and len(kept) > 1:
+        scores = list(reranker.rerank(query, [n.node.get_content() for n in kept]))
+        kept = [n for _, n in sorted(zip(scores, kept, strict=True), key=lambda pair: pair[0], reverse=True)]
+    return kept[:RAG_TOP_K]
 
 
 @dataclass
@@ -239,6 +288,39 @@ def _reasoning_from_raw(raw: Any) -> Optional[str]:
         return None
 
 
+def reasoning_delta(raw: Any) -> Optional[str]:
+    """Reasoning text in a streamed chunk (gpt-oss on Groq), if any."""
+    try:
+        choices = raw["choices"] if isinstance(raw, dict) else raw.choices
+        if not choices:
+            return None
+        delta = choices[0]["delta"] if isinstance(choices[0], dict) else choices[0].delta
+        value = delta.get("reasoning") if isinstance(delta, dict) else getattr(delta, "reasoning", None)
+        return value if isinstance(value, str) and value else None
+    except Exception:  # noqa: BLE001 - best effort only
+        return None
+
+
+def _usage_total(raw: Any) -> Optional[int]:
+    if raw is None:
+        return None
+    candidates = []
+    if isinstance(raw, dict):
+        candidates = [raw.get("usage"), (raw.get("x_groq") or {}).get("usage")]
+    else:
+        x_groq = getattr(raw, "x_groq", None)
+        candidates = [getattr(raw, "usage", None), getattr(x_groq, "usage", None) if x_groq else None]
+        extra = getattr(raw, "model_extra", None) or {}
+        candidates.append((extra.get("x_groq") or {}).get("usage") if isinstance(extra.get("x_groq"), dict) else None)
+    for usage in candidates:
+        if usage is None:
+            continue
+        total = usage.get("total_tokens") if isinstance(usage, dict) else getattr(usage, "total_tokens", None)
+        if isinstance(total, int) and total > 0:
+            return total
+    return None
+
+
 def estimate_tokens(texts: Iterable[str]) -> int:
     """Rough fallback (about 4 characters per token) if the provider omits usage."""
     return sum(max(1, len(t) // 4) for t in texts if t)
@@ -249,12 +331,9 @@ def usage_from_response(response: ChatResponse, messages: Sequence[ChatMessage])
     total = extra.get("total_tokens")
     if isinstance(total, int) and total > 0:
         return total
-    raw = response.raw
-    usage = raw.get("usage") if isinstance(raw, dict) else getattr(raw, "usage", None)
-    if usage is not None:
-        total = usage.get("total_tokens") if isinstance(usage, dict) else getattr(usage, "total_tokens", None)
-        if isinstance(total, int) and total > 0:
-            return total
+    total = _usage_total(response.raw)
+    if total:
+        return total
     return estimate_tokens([m.content or "" for m in messages] + [response.message.content or ""])
 
 
@@ -274,10 +353,15 @@ class Answer:
         }
 
 
-def finalize(response: ChatResponse, messages: Sequence[ChatMessage], sources: list[Source]) -> Answer:
+def finalize(
+    response: ChatResponse,
+    messages: Sequence[ChatMessage],
+    sources: list[Source],
+    streamed_reasoning: str = "",
+) -> Answer:
     raw_text = response.message.content or ""
     thoughts, text = split_thoughts(raw_text)
-    thoughts = thoughts or _reasoning_from_raw(response.raw)
+    thoughts = thoughts or streamed_reasoning.strip() or _reasoning_from_raw(response.raw)
     text = re.sub(r"^\s*assistant:\s*", "", text, flags=re.IGNORECASE)
     return Answer(
         text=text,

@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import tempfile
@@ -17,17 +18,18 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastembed import TextEmbedding
 from llama_index.core import Settings, StorageContext, VectorStoreIndex
 from llama_index.core.embeddings import BaseEmbedding
+from llama_index.core.llms import ChatMessage, ChatResponse, MessageRole
 from llama_index.vector_stores.qdrant import QdrantVectorStore
 from llama_parse import LlamaParse
 from pydantic import BaseModel, Field, PrivateAttr
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
-from starlette.concurrency import run_in_threadpool
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
@@ -283,27 +285,37 @@ class ChatRequest(BaseModel):
 
 def _retrieve(device_id: str, query: str):
     index = VectorStoreIndex.from_vector_store(vector_store=vector_store, embed_model=embed_model)
-    retriever = index.as_retriever(similarity_top_k=rag.RAG_TOP_K, filters=store.llama_filters(device_id))
+    retriever = index.as_retriever(similarity_top_k=rag.candidate_count(), filters=store.llama_filters(device_id))
     return retriever.retrieve(query)
 
 
-def _answer(body: ChatRequest, model_id: str, device_id: str) -> dict:
-    """Blocking RAG/chat work. Runs in a worker thread, never on the event loop."""
+def _prepare(body: ChatRequest, model_id: str, device_id: str):
+    """Retrieval and prompt building. Returns a canned answer dict, or (messages, sources)."""
     history = rag.trim_history([rag.Turn(h.role, h.content) for h in body.history])
     context = None
     if body.use_rag:
         if not app_db.has_documents(device_id):
             return _canned(rag.EMPTY_KB_MESSAGE)
-        nodes = _retrieve(device_id, rag.retrieval_query(body.message, history))
-        context = rag.build_context(nodes)
+        query = rag.retrieval_query(body.message, history)
+        nodes = _retrieve(device_id, query)
+        context = rag.build_context(rag.select_nodes(nodes, query))
         if not context.sources:
             logger.info("No chunk passed the similarity cutoff (top=%s)", _top_score(nodes))
             return _canned(rag.NOT_FOUND_MESSAGE)
         logger.info("Retrieved %s chunks, scores=%s", len(context.sources), [s.score for s in context.sources])
 
     messages = rag.build_messages(rag.build_system_prompt(model_id, body.use_rag), history, body.message, context)
+    return messages, (context.sources if context else [])
+
+
+def _answer(body: ChatRequest, model_id: str, device_id: str) -> dict:
+    """Blocking RAG/chat work. Runs in a worker thread, never on the event loop."""
+    prepared = _prepare(body, model_id, device_id)
+    if isinstance(prepared, dict):
+        return prepared
+    messages, sources = prepared
     response = rag.get_llm(model_id).chat(messages)
-    return rag.finalize(response, messages, context.sources if context else []).as_dict()
+    return rag.finalize(response, messages, sources).as_dict()
 
 
 def _canned(text: str) -> dict:
@@ -378,6 +390,79 @@ async def chat(request: Request, body: ChatRequest, device_id: str = Depends(cur
     return {**result, "tokens_used_total": tokens_total, "token_limit": settings.device_token_limit}
 
 
+def _sse(event: str, data: Any) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@app.post("/api/chat/stream")
+@limiter.limit(settings.rate_limit_chat, key_func=device_rate_key)
+@limiter.limit(settings.rate_limit_chat_per_ip, key_func=ip_rate_key)
+async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depends(current_device)):
+    """Same as /api/chat, streamed as server-sent events.
+
+    Events: ``sources`` (list), ``thought`` / ``delta`` ({"text"}), then ``done``
+    (the full answer, like /api/chat) or ``error`` ({"detail", "status"}).
+    """
+    model_id = validate_model(body.model_id)
+    app_db.ensure_available(device_id)
+    request_id = _request_id(request)
+    try:
+        prepared = await run_in_threadpool(_prepare, body, model_id, device_id)
+    except Exception as e:
+        logger.exception("Retrieval failed request_id=%s", request_id)
+        raise _llm_error_to_http(e) from e
+
+    async def events():
+        if isinstance(prepared, dict):
+            yield _sse("sources", [])
+            totals = {"tokens_used_total": app_db.used(device_id), "token_limit": settings.device_token_limit}
+            yield _sse("done", {**prepared, **totals})
+            return
+
+        messages, sources = prepared
+        yield _sse("sources", [s.as_dict() for s in sources])
+        parts: list[str] = []
+        reasoning: list[str] = []
+        last = None
+        counted = False
+        try:
+            stream = await run_in_threadpool(rag.get_llm(model_id).stream_chat, messages)
+            async for chunk in iterate_in_threadpool(stream):
+                last = chunk
+                thought = rag.reasoning_delta(chunk.raw)
+                if thought:
+                    reasoning.append(thought)
+                    yield _sse("thought", {"text": thought})
+                if chunk.delta:
+                    parts.append(chunk.delta)
+                    yield _sse("delta", {"text": chunk.delta})
+
+            final = ChatResponse(
+                message=ChatMessage(role=MessageRole.ASSISTANT, content="".join(parts)),
+                raw=last.raw if last is not None else None,
+                additional_kwargs=(last.additional_kwargs if last is not None else {}) or {},
+            )
+            answer = rag.finalize(final, messages, sources, "".join(reasoning))
+            total = app_db.add(device_id, answer.tokens_used)
+            counted = True
+            logger.info("Chat stream ok request_id=%s model=%s tokens=%s", request_id, model_id, answer.tokens_used)
+            yield _sse("done", {**answer.as_dict(), "tokens_used_total": total, "token_limit": settings.device_token_limit})
+        except Exception as e:
+            logger.exception("Chat stream failed request_id=%s model=%s", request_id, model_id)
+            http = _llm_error_to_http(e)
+            yield _sse("error", {"detail": http.detail, "status": http.status_code, "request_id": request_id})
+        finally:
+            if not counted and parts:
+                # Client disconnected or the stream failed midway: still charge what was generated.
+                app_db.add(device_id, rag.estimate_tokens([m.content or "" for m in messages] + parts))
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Request-ID": request_id},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Upload: validated and saved in the request, parsed and indexed in the
 # background. The client polls GET /api/upload/{job_id}.
@@ -395,11 +480,15 @@ def _sha256(path: str) -> str:
 def _index_documents(device_id: str, doc_id: str, file_name: str, documents) -> int:
     """Chunk, embed and store documents for one device. Returns the chunk count."""
     private_keys = [store.DEVICE_KEY, store.DOC_KEY]
-    for doc in documents:
+    # LlamaParse returns one document per page, in order.
+    paged = len(documents) > 1
+    for number, doc in enumerate(documents, start=1):
         doc.metadata.update({store.DEVICE_KEY: device_id, store.DOC_KEY: doc_id, "file_name": file_name})
+        if paged:
+            doc.metadata.setdefault("page", number)
         doc.excluded_embed_metadata_keys = list({*doc.excluded_embed_metadata_keys, *private_keys})
         doc.excluded_llm_metadata_keys = list({*doc.excluded_llm_metadata_keys, *private_keys})
-    nodes = Settings.node_parser.get_nodes_from_documents(documents)
+    nodes = rag.split_documents(documents)
     storage_context = StorageContext.from_defaults(vector_store=vector_store)
     VectorStoreIndex(nodes, storage_context=storage_context, embed_model=embed_model)
     return len(nodes)
