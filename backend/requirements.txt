@@ -1,15 +1,13 @@
-streamlit
-extra-streamlit-components
-python-dotenv
-llama-index
-llama-parse
-llama-index-llms-groq
-fastembed
-llama-index-vector-stores-qdrant
-qdrant-client
-tiktoken
-fastapi
-uvicorn
-duckduckgo-search
-slowapi
-python-multipart
+# API runtime dependencies. Pinned to the versions the test suite runs on.
+# Upgrade deliberately: pip install -U <pkg>, run pytest, then update the pin.
+fastapi==0.168.1
+uvicorn[standard]==0.57.0
+python-multipart==0.0.34
+python-dotenv==1.2.4
+slowapi==0.1.10
+llama-index-core==0.14.26
+llama-index-llms-groq==0.7.0
+llama-index-vector-stores-qdrant==0.11.0
+llama-parse==0.6.94
+qdrant-client==1.20.1
+fastembed==0.10.0

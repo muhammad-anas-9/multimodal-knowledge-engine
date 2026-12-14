@@ -125,8 +125,7 @@ class AppDB:
         """Devices that have documents but haven't been seen for a while."""
         cutoff = time.time() - older_than_seconds
         rows = self._all(
-            "SELECT DISTINCT d.device_id FROM documents d JOIN devices v ON v.device_id = d.device_id "
-            "WHERE v.last_seen < ?",
+            "SELECT DISTINCT d.device_id FROM documents d JOIN devices v ON v.device_id = d.device_id WHERE v.last_seen < ?",
             (cutoff,),
         )
         return [r["device_id"] for r in rows]
@@ -184,8 +183,7 @@ class AppDB:
         job_id = uuid.uuid4().hex
         now = time.time()
         self._exec(
-            "INSERT INTO jobs (job_id, device_id, file_name, status, created_at, updated_at) "
-            "VALUES (?, ?, ?, 'queued', ?, ?)",
+            "INSERT INTO jobs (job_id, device_id, file_name, status, created_at, updated_at) VALUES (?, ?, ?, 'queued', ?, ?)",
             (job_id, device_id, file_name, now, now),
         )
         return job_id

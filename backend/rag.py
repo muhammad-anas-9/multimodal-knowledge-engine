@@ -42,9 +42,7 @@ HISTORY_MAX_CHARS = _int_env("HISTORY_MAX_CHARS", 6_000)
 SOURCE_PREVIEW_CHARS = 400
 LLM_TIMEOUT_SECONDS = _float_env("LLM_TIMEOUT_SECONDS", 60.0)
 
-EMPTY_KB_MESSAGE = (
-    "Your knowledge base is empty. Upload a document first, or turn off RAG mode to chat normally."
-)
+EMPTY_KB_MESSAGE = "Your knowledge base is empty. Upload a document first, or turn off RAG mode to chat normally."
 NOT_FOUND_MESSAGE = (
     "I couldn't find anything about that in your uploaded documents. "
     "Try rephrasing the question, or turn off RAG mode to ask the model directly."
@@ -55,9 +53,7 @@ NOT_FOUND_MESSAGE = (
 # Prompts
 # ---------------------------------------------------------------------------
 
-_IDENTITY = (
-    "You are the Multimodal RAG Assistant, an app built by Anas, running on the model {model_id}."
-)
+_IDENTITY = "You are the Multimodal RAG Assistant, an app built by Anas, running on the model {model_id}."
 
 _RAG_RULES = """\
 Answer the user's question using only the numbered document excerpts in the latest user message.
@@ -199,10 +195,7 @@ def build_messages(
         role = MessageRole.USER if turn.role == "user" else MessageRole.ASSISTANT
         messages.append(ChatMessage(role=role, content=turn.content))
     if context is not None:
-        content = (
-            f"Document excerpts:\n<excerpts>\n{context.prompt_block}\n</excerpts>\n\n"
-            f"Question: {message}"
-        )
+        content = f"Document excerpts:\n<excerpts>\n{context.prompt_block}\n</excerpts>\n\nQuestion: {message}"
     else:
         content = message
     messages.append(ChatMessage(role=MessageRole.USER, content=content))

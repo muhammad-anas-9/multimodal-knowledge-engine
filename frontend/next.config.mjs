@@ -1,8 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  typescript: {
-    ignoreBuildErrors: true,
-  },
+  // Self-contained server bundle for the Docker image.
+  output: 'standalone',
   images: {
     unoptimized: true,
   },

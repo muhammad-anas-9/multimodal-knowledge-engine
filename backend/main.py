@@ -4,6 +4,7 @@ import hashlib
 import logging
 import os
 import tempfile
+import time
 import uuid
 import warnings
 from pathlib import Path
@@ -13,13 +14,11 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", module="pydantic")
 
 from dotenv import load_dotenv
-from fastembed import TextEmbedding
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from starlette.concurrency import run_in_threadpool
-from starlette.exceptions import HTTPException as StarletteHTTPException
+from fastembed import TextEmbedding
 from llama_index.core import Settings, StorageContext, VectorStoreIndex
 from llama_index.core.embeddings import BaseEmbedding
 from llama_index.vector_stores.qdrant import QdrantVectorStore
@@ -28,10 +27,15 @@ from pydantic import BaseModel, Field, PrivateAttr
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 
 # Security settings read the environment, so import them after load_dotenv.
+import db  # noqa: E402
+import rag  # noqa: E402
+import store  # noqa: E402
 from security import (  # noqa: E402
     DEVICE_ID_HEADER,
     DEVICE_TOKEN_HEADER,
@@ -47,9 +51,6 @@ from security import (  # noqa: E402
     validate_model,
     validate_upload_name,
 )
-import db  # noqa: E402
-import rag  # noqa: E402
-import store  # noqa: E402
 
 try:  # Groq's LlamaIndex client is built on the OpenAI SDK.
     import openai
@@ -61,11 +62,17 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 logger = logging.getLogger("rag_api")
+access_logger = logging.getLogger("rag_api.access")
 
 limiter = Limiter(key_func=ip_rate_key, default_limits=[settings.rate_limit_default])
 
+
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
+    # Load the embedding model at startup, not at import, and off the event loop.
+    global embed_model
+    embed_model = await run_in_threadpool(LocalFastEmbedEmbedding, model_name=EMBED_MODEL_NAME)
+    Settings.embed_model = embed_model
     interrupted = app_db.fail_interrupted_jobs()
     if interrupted:
         logger.warning("Marked %s interrupted upload jobs as failed", interrupted)
@@ -90,13 +97,23 @@ app.add_middleware(SlowAPIMiddleware)
 @app.middleware("http")
 async def add_request_id(request: Request, call_next):
     request.state.request_id = new_request_id()
+    started = time.perf_counter()
     try:
         response = await call_next(request)
     except Exception:
         # Handled here (inside CORS) so the browser can still read the error.
         logger.exception("Unhandled error request_id=%s path=%s", request.state.request_id, request.url.path)
-        return _error(request, 500, "Something went wrong on our side. Please try again.")
+        response = _error(request, 500, "Something went wrong on our side. Please try again.")
     response.headers["X-Request-ID"] = request.state.request_id
+    if request.url.path not in ("/health", "/ready"):
+        access_logger.info(
+            "request_id=%s method=%s path=%s status=%s duration_ms=%.0f",
+            request.state.request_id,
+            request.method,
+            request.url.path,
+            response.status_code,
+            (time.perf_counter() - started) * 1000,
+        )
     return response
 
 
@@ -155,23 +172,26 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     return _error(request, 500, "Something went wrong on our side. Please try again.")
 
 
+_BUSY = "The model is busy right now. Please try again shortly or pick another model."
+_GONE = "Selected model is no longer available. Please choose another model."
+_UPSTREAM = "The language model service had a problem. Please try again."
+
+
 def _llm_error_to_http(exc: Exception) -> HTTPException:
     """Map LLM provider errors to safe client messages. Details stay in logs."""
     message = str(exc).lower()
     if openai is not None:
         if isinstance(exc, openai.RateLimitError):
-            return HTTPException(status_code=429, detail="The model is busy right now. Please try again shortly or pick another model.")
-        if isinstance(exc, openai.NotFoundError) or (
-            isinstance(exc, openai.BadRequestError) and "decommissioned" in message
-        ):
-            return HTTPException(status_code=400, detail="Selected model is no longer available. Please choose another model.")
+            return HTTPException(status_code=429, detail=_BUSY)
+        if isinstance(exc, openai.NotFoundError) or (isinstance(exc, openai.BadRequestError) and "decommissioned" in message):
+            return HTTPException(status_code=400, detail=_GONE)
         if isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError, openai.APIStatusError)):
-            return HTTPException(status_code=502, detail="The language model service had a problem. Please try again.")
+            return HTTPException(status_code=502, detail=_UPSTREAM)
     if "decommissioned" in message or "model_not_found" in message:
-        return HTTPException(status_code=400, detail="Selected model is no longer available. Please choose another model.")
+        return HTTPException(status_code=400, detail=_GONE)
     if "rate limit" in message or "rate_limit" in message:
-        return HTTPException(status_code=429, detail="The model is busy right now. Please try again shortly or pick another model.")
-    return HTTPException(status_code=502, detail="The language model service had a problem. Please try again.")
+        return HTTPException(status_code=429, detail=_BUSY)
+    return HTTPException(status_code=502, detail=_UPSTREAM)
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +214,8 @@ class LocalFastEmbedEmbedding(BaseEmbedding):
 
     def __init__(self, model_name: str = "BAAI/bge-small-en-v1.5", **kwargs: Any) -> None:
         super().__init__(model_name=model_name, **kwargs)
-        self._model = TextEmbedding(model_name=model_name)
+        # FASTEMBED_CACHE_PATH lets the Docker image ship the model pre-downloaded.
+        self._model = TextEmbedding(model_name=model_name, cache_dir=os.getenv("FASTEMBED_CACHE_PATH") or None)
 
     def _get_query_embedding(self, query: str) -> List[float]:
         return next(self._model.query_embed(query)).tolist()
@@ -209,9 +230,10 @@ class LocalFastEmbedEmbedding(BaseEmbedding):
         return [vec.tolist() for vec in self._model.passage_embed(texts)]
 
 
-embed_model = LocalFastEmbedEmbedding(model_name="BAAI/bge-small-en-v1.5")
-# Only the embedding model is global (it's read-only). LLMs are per request.
-Settings.embed_model = embed_model
+EMBED_MODEL_NAME = os.getenv("EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+# Loaded in lifespan(). Only the embedding model is global (it's read-only);
+# LLMs are created per request.
+embed_model: LocalFastEmbedEmbedding | None = None
 
 
 def current_device(device_id: str = Depends(require_device)) -> str:
@@ -279,9 +301,7 @@ def _answer(body: ChatRequest, model_id: str, device_id: str) -> dict:
             return _canned(rag.NOT_FOUND_MESSAGE)
         logger.info("Retrieved %s chunks, scores=%s", len(context.sources), [s.score for s in context.sources])
 
-    messages = rag.build_messages(
-        rag.build_system_prompt(model_id, body.use_rag), history, body.message, context
-    )
+    messages = rag.build_messages(rag.build_system_prompt(model_id, body.use_rag), history, body.message, context)
     response = rag.get_llm(model_id).chat(messages)
     return rag.finalize(response, messages, context.sources if context else []).as_dict()
 
@@ -298,7 +318,23 @@ def _top_score(nodes) -> float | None:
 @app.get("/health")
 @limiter.exempt
 async def health():
+    """Liveness: the process is up."""
     return {"status": "ok"}
+
+
+@app.get("/ready")
+@limiter.exempt
+async def ready():
+    """Readiness: the embedding model is loaded and Qdrant answers."""
+    try:
+        await run_in_threadpool(qdrant_client.collection_exists, store.COLLECTION)
+        qdrant_ok = True
+    except Exception:
+        logger.exception("Qdrant readiness check failed")
+        qdrant_ok = False
+    ok = embed_model is not None and qdrant_ok
+    body = {"status": "ready" if ok else "starting", "embedding_model": embed_model is not None, "qdrant": qdrant_ok}
+    return JSONResponse(status_code=200 if ok else 503, content=body)
 
 
 @app.get("/api/models")
@@ -333,9 +369,7 @@ async def chat(request: Request, body: ChatRequest, device_id: str = Depends(cur
     except HTTPException:
         raise
     except Exception as e:
-        logger.exception(
-            "Chat failed request_id=%s model=%s use_rag=%s", _request_id(request), model_id, body.use_rag
-        )
+        logger.exception("Chat failed request_id=%s model=%s use_rag=%s", _request_id(request), model_id, body.use_rag)
         raise _llm_error_to_http(e) from e
 
     tokens_used = result["tokens_used_this_turn"]
