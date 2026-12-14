@@ -21,11 +21,11 @@ def _install_llm(monkeypatch, llm):
     monkeypatch.setattr(rag, "get_llm", lambda model_id: llm)
 
 
-def _index(app_module, device_headers, texts):
-    from security import collection_name_for
-
-    docs = [Document(text=t, metadata={"file_name": "facts.pdf", "page": i + 1}) for i, t in enumerate(texts)]
-    app_module._index_documents(collection_name_for(device_headers["X-Device-Id"]), docs)
+def _index(app_module, device_headers, texts, doc_id="doc1"):
+    device_id = device_headers["X-Device-Id"]
+    docs = [Document(text=t, metadata={"page": i + 1}) for i, t in enumerate(texts)]
+    chunks = app_module._index_documents(device_id, doc_id, "facts.pdf", docs)
+    app_module.app_db.add_document(device_id, doc_id, "facts.pdf", doc_id, chunks)
 
 
 def test_rag_makes_one_llm_call_and_returns_sources(client, session, app_module, monkeypatch):
@@ -116,3 +116,29 @@ def test_trim_history_respects_budget():
     kept = rag.trim_history(turns)
     assert len(kept) <= rag.HISTORY_MAX_TURNS
     assert kept[0].role == "user"
+
+
+def test_devices_cannot_see_each_others_documents(client, session, app_module, monkeypatch):
+    llm = FakeLLM()
+    _install_llm(monkeypatch, llm)
+    _index(app_module, session, ["The secret launch code is 4242."])
+
+    other = client.post("/api/session").json()
+    other_headers = {"X-Device-Id": other["device_id"], "X-Device-Token": other["device_token"]}
+    _index(app_module, other_headers, ["Cats sleep a lot."], doc_id="doc2")
+
+    r = client.post(
+        "/api/chat",
+        headers=other_headers,
+        json={"message": "What is the secret launch code?", "model_id": "openai/gpt-oss-20b", "use_rag": True},
+    )
+    assert r.status_code == 200
+    assert all("4242" not in s["text"] for s in r.json()["sources"])
+    assert all("4242" not in m.content for call in llm.calls for m in call)
+
+
+def test_token_usage_is_tracked_on_the_server(client, session, monkeypatch):
+    _install_llm(monkeypatch, FakeLLM())
+    for _ in range(2):
+        client.post("/api/chat", headers=session, json={"message": "hi", "model_id": "openai/gpt-oss-20b", "use_rag": False})
+    assert client.get("/api/usage", headers=session).json()["tokens_used"] == 200

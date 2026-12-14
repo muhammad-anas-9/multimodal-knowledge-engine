@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction } from 'react'
-import { Brain, CheckCircle2, ChevronDown, ChevronUp, FileText, UploadCloud, Trash2, Sparkles, Send, Loader2 } from 'lucide-react'
+import { Brain, ChevronDown, ChevronUp, FileText, UploadCloud, Trash2, Sparkles, Send, Loader2, X } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
@@ -18,7 +18,17 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
-import { sendChatMessage, uploadDocument, clearKnowledgeBase, type HistoryTurn, type Source } from '@/lib/api'
+import {
+  sendChatMessage,
+  uploadDocument,
+  clearKnowledgeBase,
+  listDocuments,
+  deleteDocument,
+  type HistoryTurn,
+  type IndexedDocument,
+  type Source,
+  type UploadJob,
+} from '@/lib/api'
 
 interface Message {
   id: string
@@ -80,8 +90,18 @@ export function Sidebar({
 }: SidebarProps) {
   const [uploading, setUploading] = useState(false)
   const [clearing, setClearing] = useState(false)
-  const [uploadedFileName, setUploadedFileName] = useState<string | null>(null)
+  const [uploadStatus, setUploadStatus] = useState<UploadJob['status'] | null>(null)
+  const [documents, setDocuments] = useState<IndexedDocument[]>([])
+  const [deletingId, setDeletingId] = useState<string | null>(null)
   const [uploadError, setUploadError] = useState<string | null>(null)
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!deviceId) return
+    listDocuments()
+      .then(setDocuments)
+      .catch((error) => console.error('Could not load documents:', error))
+  }, [deviceId])
   const fileInputRef = useRef<HTMLInputElement>(null)
   const usagePercentage = currentDeviceTokens / PORTFOLIO_LIMIT
 
@@ -92,13 +112,20 @@ export function Sidebar({
         throw new Error('Missing device ID. Refresh and try again.')
       }
       setUploadError(null)
-      const result = await uploadDocument(file)
-      setUploadedFileName(result.filename)
+      setUploadNotice(null)
+      const result = await uploadDocument(file, setUploadStatus)
+      setUploadNotice(
+        result.status === 'duplicate'
+          ? `${result.document.file_name} is already in your knowledge base.`
+          : `${result.document.file_name} is indexed and ready.`
+      )
+      setDocuments(await listDocuments())
     } catch (error) {
       console.error('Upload failed:', error)
       setUploadError(error instanceof Error ? error.message : 'Upload failed. Please try again.')
     } finally {
       setUploading(false)
+      setUploadStatus(null)
       if (fileInputRef.current) {
         fileInputRef.current.value = ''
       }
@@ -114,13 +141,27 @@ export function Sidebar({
       setUploadError(null)
       await clearKnowledgeBase()
       localStorage.removeItem('chat_history')
-      setUploadedFileName(null)
+      setDocuments([])
+      setUploadNotice(null)
       onKnowledgeBaseCleared()
     } catch (error) {
       console.error('Clear failed:', error)
       setUploadError(error instanceof Error ? error.message : 'Could not clear the knowledge base.')
     } finally {
       setClearing(false)
+    }
+  }
+
+  const handleDeleteDocument = async (doc: IndexedDocument) => {
+    setDeletingId(doc.doc_id)
+    setUploadError(null)
+    try {
+      await deleteDocument(doc.doc_id)
+      setDocuments((prev) => prev.filter((d) => d.doc_id !== doc.doc_id))
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : 'Could not remove the document.')
+    } finally {
+      setDeletingId(null)
     }
   }
 
@@ -205,18 +246,45 @@ export function Sidebar({
           >
             {uploading ? (
               <Loader2 className="mx-auto size-8 animate-spin text-primary" />
-            ) : uploadedFileName ? (
-              <CheckCircle2 className="mx-auto size-8 text-green-500" />
             ) : (
               <UploadCloud className="mx-auto size-8 text-muted-foreground transition-colors group-hover:text-primary" />
             )}
             <p className="mt-2 text-sm font-medium text-sidebar-foreground">
-              {uploading ? 'Uploading...' : uploadedFileName ?? 'Upload Document'}
+              {!uploading
+                ? 'Upload Document'
+                : uploadStatus === 'processing'
+                  ? 'Reading and indexing...'
+                  : uploadStatus === 'queued'
+                    ? 'Waiting to process...'
+                    : 'Uploading...'}
             </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {uploadedFileName ? 'Document indexed and ready for RAG' : 'PDF, Office, text or image, up to 20 MB'}
-            </p>
+            <p className="mt-1 text-xs text-muted-foreground">PDF, Office, text or image, up to 20 MB</p>
           </div>
+          {uploadNotice && !uploadError && <p className="text-xs text-green-500">{uploadNotice}</p>}
+          {documents.length > 0 && (
+            <ul className="space-y-1">
+              {documents.map((doc) => (
+                <li
+                  key={doc.doc_id}
+                  className="flex items-center gap-2 rounded-md border border-sidebar-border bg-sidebar-accent/50 px-2 py-1.5 text-xs"
+                >
+                  <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="flex-1 truncate text-sidebar-foreground" title={doc.file_name}>
+                    {doc.file_name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteDocument(doc)}
+                    disabled={deletingId === doc.doc_id}
+                    aria-label={`Remove ${doc.file_name}`}
+                    className="rounded p-0.5 text-muted-foreground hover:text-destructive disabled:opacity-50"
+                  >
+                    {deletingId === doc.doc_id ? <Loader2 className="size-3.5 animate-spin" /> : <X className="size-3.5" />}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           {uploadError && (
             <p role="alert" className="text-xs text-destructive">
               {uploadError}

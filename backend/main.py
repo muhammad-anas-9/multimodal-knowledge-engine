@@ -1,7 +1,11 @@
+import asyncio
+import contextlib
+import hashlib
 import logging
 import os
-import warnings
 import tempfile
+import uuid
+import warnings
 from pathlib import Path
 from typing import Any, List, Literal
 
@@ -21,7 +25,6 @@ from llama_index.core.embeddings import BaseEmbedding
 from llama_index.vector_stores.qdrant import QdrantVectorStore
 from llama_parse import LlamaParse
 from pydantic import BaseModel, Field, PrivateAttr
-from qdrant_client import QdrantClient
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -33,7 +36,6 @@ from security import (  # noqa: E402
     DEVICE_ID_HEADER,
     DEVICE_TOKEN_HEADER,
     client_ip,
-    collection_name_for,
     device_rate_key,
     ip_rate_key,
     issue_device_session,
@@ -42,11 +44,12 @@ from security import (  # noqa: E402
     require_device,
     save_upload_with_limit,
     settings,
-    token_ledger,
     validate_model,
     validate_upload_name,
 )
+import db  # noqa: E402
 import rag  # noqa: E402
+import store  # noqa: E402
 
 try:  # Groq's LlamaIndex client is built on the OpenAI SDK.
     import openai
@@ -61,7 +64,20 @@ logger = logging.getLogger("rag_api")
 
 limiter = Limiter(key_func=ip_rate_key, default_limits=[settings.rate_limit_default])
 
-app = FastAPI(title="Multimodal RAG Assistant API")
+@contextlib.asynccontextmanager
+async def lifespan(_: FastAPI):
+    interrupted = app_db.fail_interrupted_jobs()
+    if interrupted:
+        logger.warning("Marked %s interrupted upload jobs as failed", interrupted)
+    await run_in_threadpool(store.ensure_collection, qdrant_client, qdrant_mode)
+    cleanup = asyncio.create_task(_cleanup_loop())
+    try:
+        yield
+    finally:
+        cleanup.cancel()
+
+
+app = FastAPI(title="Multimodal RAG Assistant API", lifespan=lifespan)
 app.state.limiter = limiter
 app.add_middleware(SlowAPIMiddleware)
 
@@ -90,7 +106,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.frontend_origins),
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type", DEVICE_ID_HEADER, DEVICE_TOKEN_HEADER],
     expose_headers=["X-Request-ID", "Retry-After"],
 )
@@ -158,7 +174,20 @@ def _llm_error_to_http(exc: Exception) -> HTTPException:
     return HTTPException(status_code=502, detail="The language model service had a problem. Please try again.")
 
 
-qdrant_client = QdrantClient(location=":memory:")
+# ---------------------------------------------------------------------------
+# Storage: Qdrant for vectors, SQLite for usage, documents and upload jobs
+# ---------------------------------------------------------------------------
+
+app_db = db.open_db(settings.device_token_limit)
+qdrant_client, qdrant_mode = store.connect()
+vector_store = QdrantVectorStore(client=qdrant_client, collection_name=store.COLLECTION)
+
+MAX_DOCUMENTS_PER_DEVICE = int(os.getenv("MAX_DOCUMENTS_PER_DEVICE", "10"))
+MAX_ACTIVE_UPLOADS_PER_DEVICE = 2
+KB_TTL_DAYS = float(os.getenv("KB_TTL_DAYS", "7"))
+CLEANUP_INTERVAL_SECONDS = float(os.getenv("CLEANUP_INTERVAL_MINUTES", "60")) * 60
+_background_tasks: set[asyncio.Task] = set()
+
 
 class LocalFastEmbedEmbedding(BaseEmbedding):
     _model: TextEmbedding = PrivateAttr()
@@ -184,6 +213,39 @@ embed_model = LocalFastEmbedEmbedding(model_name="BAAI/bge-small-en-v1.5")
 # Only the embedding model is global (it's read-only). LLMs are per request.
 Settings.embed_model = embed_model
 
+
+def current_device(device_id: str = Depends(require_device)) -> str:
+    """Verified device id; also records activity for the inactivity cleanup."""
+    app_db.touch(device_id)
+    return device_id
+
+
+async def _cleanup_loop() -> None:
+    """Delete knowledge bases of devices inactive for KB_TTL_DAYS."""
+    while True:
+        try:
+            await run_in_threadpool(cleanup_stale_devices)
+        except Exception:
+            logger.exception("Cleanup run failed")
+        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+
+
+def cleanup_stale_devices() -> int:
+    stale = app_db.stale_devices(KB_TTL_DAYS * 86400)
+    for device_id in stale:
+        store.delete_points(qdrant_client, device_id)
+        app_db.delete_documents(device_id)
+    app_db.prune_jobs(86400)
+    if stale:
+        logger.info("Cleanup removed knowledge bases of %s inactive devices", len(stale))
+    return len(stale)
+
+
+# ---------------------------------------------------------------------------
+# Chat
+# ---------------------------------------------------------------------------
+
+
 class HistoryItem(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(max_length=settings.max_message_chars * 4)
@@ -197,24 +259,20 @@ class ChatRequest(BaseModel):
     history: List[HistoryItem] = Field(default_factory=list, max_length=40)
 
 
-def _index_for(collection_name: str) -> VectorStoreIndex:
-    vector_store = QdrantVectorStore(client=qdrant_client, collection_name=collection_name)
-    return VectorStoreIndex.from_vector_store(vector_store=vector_store, embed_model=embed_model)
-
-
-def _retrieve(collection_name: str, query: str):
-    retriever = _index_for(collection_name).as_retriever(similarity_top_k=rag.RAG_TOP_K)
+def _retrieve(device_id: str, query: str):
+    index = VectorStoreIndex.from_vector_store(vector_store=vector_store, embed_model=embed_model)
+    retriever = index.as_retriever(similarity_top_k=rag.RAG_TOP_K, filters=store.llama_filters(device_id))
     return retriever.retrieve(query)
 
 
-def _answer(body: ChatRequest, model_id: str, collection: str) -> dict:
+def _answer(body: ChatRequest, model_id: str, device_id: str) -> dict:
     """Blocking RAG/chat work. Runs in a worker thread, never on the event loop."""
     history = rag.trim_history([rag.Turn(h.role, h.content) for h in body.history])
     context = None
     if body.use_rag:
-        if not qdrant_client.collection_exists(collection):
+        if not app_db.has_documents(device_id):
             return _canned(rag.EMPTY_KB_MESSAGE)
-        nodes = _retrieve(collection, rag.retrieval_query(body.message, history))
+        nodes = _retrieve(device_id, rag.retrieval_query(body.message, history))
         context = rag.build_context(nodes)
         if not context.sources:
             logger.info("No chunk passed the similarity cutoff (top=%s)", _top_score(nodes))
@@ -253,25 +311,25 @@ async def list_models(request: Request):
 async def create_session(request: Request):
     """Issue a new device id plus a signed token that proves ownership of it."""
     session = issue_device_session()
+    app_db.touch(session["device_id"])
     logger.info("Issued device session ip=%s", client_ip(request))
     return {**session, "token_limit": settings.device_token_limit}
 
 
 @app.get("/api/usage")
-async def usage(request: Request, device_id: str = Depends(require_device)):
-    return {"tokens_used": token_ledger.used(device_id), "token_limit": settings.device_token_limit}
+async def usage(request: Request, device_id: str = Depends(current_device)):
+    return {"tokens_used": app_db.used(device_id), "token_limit": settings.device_token_limit}
 
 
 @app.post("/api/chat")
 @limiter.limit(settings.rate_limit_chat, key_func=device_rate_key)
 @limiter.limit(settings.rate_limit_chat_per_ip, key_func=ip_rate_key)
-async def chat(request: Request, body: ChatRequest, device_id: str = Depends(require_device)):
+async def chat(request: Request, body: ChatRequest, device_id: str = Depends(current_device)):
     model_id = validate_model(body.model_id)
-    token_ledger.ensure_available(device_id)
-    collection = collection_name_for(device_id)
+    app_db.ensure_available(device_id)
 
     try:
-        result = await run_in_threadpool(_answer, body, model_id, collection)
+        result = await run_in_threadpool(_answer, body, model_id, device_id)
     except HTTPException:
         raise
     except Exception as e:
@@ -281,75 +339,160 @@ async def chat(request: Request, body: ChatRequest, device_id: str = Depends(req
         raise _llm_error_to_http(e) from e
 
     tokens_used = result["tokens_used_this_turn"]
-    tokens_total = token_ledger.add(device_id, tokens_used)
+    tokens_total = app_db.add(device_id, tokens_used)
     logger.info("Chat ok request_id=%s model=%s tokens=%s", _request_id(request), model_id, tokens_used)
     return {**result, "tokens_used_total": tokens_total, "token_limit": settings.device_token_limit}
 
 
-def _index_documents(collection: str, documents) -> None:
-    vector_store = QdrantVectorStore(client=qdrant_client, collection_name=collection)
+# ---------------------------------------------------------------------------
+# Upload: validated and saved in the request, parsed and indexed in the
+# background. The client polls GET /api/upload/{job_id}.
+# ---------------------------------------------------------------------------
+
+
+def _sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _index_documents(device_id: str, doc_id: str, file_name: str, documents) -> int:
+    """Chunk, embed and store documents for one device. Returns the chunk count."""
+    private_keys = [store.DEVICE_KEY, store.DOC_KEY]
+    for doc in documents:
+        doc.metadata.update({store.DEVICE_KEY: device_id, store.DOC_KEY: doc_id, "file_name": file_name})
+        doc.excluded_embed_metadata_keys = list({*doc.excluded_embed_metadata_keys, *private_keys})
+        doc.excluded_llm_metadata_keys = list({*doc.excluded_llm_metadata_keys, *private_keys})
+    nodes = Settings.node_parser.get_nodes_from_documents(documents)
     storage_context = StorageContext.from_defaults(vector_store=vector_store)
-    VectorStoreIndex.from_documents(documents, storage_context=storage_context, embed_model=embed_model)
+    VectorStoreIndex(nodes, storage_context=storage_context, embed_model=embed_model)
+    return len(nodes)
 
 
-@app.post("/api/upload")
+async def _process_upload(job_id: str, device_id: str, file_name: str, sha256: str, path: str) -> None:
+    doc_id = uuid.uuid4().hex
+    try:
+        app_db.update_job(job_id, "processing")
+        try:
+            documents = await LlamaParse(result_type="markdown").aload_data(path)
+        except Exception:
+            logger.exception("Parsing failed job=%s", job_id)
+            app_db.update_job(job_id, "failed", "We couldn't read that document. Please check the file and try again.")
+            return
+        if not documents or not any(d.text.strip() for d in documents):
+            app_db.update_job(job_id, "failed", "We couldn't find any readable content in that document.")
+            return
+        chunks = await run_in_threadpool(_index_documents, device_id, doc_id, file_name, documents)
+        app_db.add_document(device_id, doc_id, file_name, sha256, chunks)
+        app_db.update_job(job_id, "done", doc_id=doc_id)
+        logger.info("Indexed upload job=%s chunks=%s", job_id, chunks)
+    except Exception:
+        logger.exception("Indexing failed job=%s", job_id)
+        # Don't leave half-indexed chunks behind.
+        with contextlib.suppress(Exception):
+            await run_in_threadpool(store.delete_points, qdrant_client, device_id, doc_id)
+        app_db.update_job(job_id, "failed", "Something went wrong while indexing. Please try again.")
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
+@app.post("/api/upload", status_code=202)
 @limiter.limit(settings.rate_limit_upload, key_func=device_rate_key)
 @limiter.limit(settings.rate_limit_upload_per_ip, key_func=ip_rate_key)
 async def upload(
     request: Request,
     file: UploadFile = File(...),
-    device_id: str = Depends(require_device),
+    device_id: str = Depends(current_device),
 ):
     reject_oversized_request(request)
     safe_name, suffix = validate_upload_name(file.filename)
-    collection = collection_name_for(device_id)
 
-    if not await run_in_threadpool(qdrant_client.collection_exists, collection):
-        existing = len((await run_in_threadpool(qdrant_client.get_collections)).collections)
-        if existing >= settings.max_knowledge_bases:
-            logger.warning("Knowledge base cap reached (%s); rejecting new device upload", existing)
-            raise HTTPException(
-                status_code=503,
-                detail="The demo is at capacity right now. Please try again later.",
-            )
+    if app_db.active_jobs(device_id) >= MAX_ACTIVE_UPLOADS_PER_DEVICE:
+        raise HTTPException(status_code=429, detail="Please wait for your current uploads to finish.")
+    if app_db.document_count(device_id) >= MAX_DOCUMENTS_PER_DEVICE:
+        raise HTTPException(
+            status_code=409,
+            detail=f"You can keep up to {MAX_DOCUMENTS_PER_DEVICE} documents. Remove one to add another.",
+        )
+    if not app_db.has_documents(device_id) and app_db.knowledge_base_count() >= settings.max_knowledge_bases:
+        logger.warning("Knowledge base cap reached; rejecting new device upload")
+        raise HTTPException(status_code=503, detail="The demo is at capacity right now. Please try again later.")
 
     temp_file_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
             temp_file_path = temp_file.name
             size = await save_upload_with_limit(file, suffix, temp_file)
-
-        try:
-            documents = await LlamaParse(result_type="markdown").aload_data(temp_file_path)
-        except Exception as e:
-            logger.exception("Parsing failed request_id=%s file_type=%s", _request_id(request), suffix)
-            raise HTTPException(
-                status_code=422,
-                detail="We couldn't read that document. Please check the file and try again.",
-            ) from e
-
-        if not documents:
-            raise HTTPException(
-                status_code=422,
-                detail="We couldn't find any readable content in that document.",
-            )
-
-        for doc in documents:
-            doc.metadata["file_name"] = safe_name
-        await run_in_threadpool(_index_documents, collection, documents)
-        logger.info("Indexed upload request_id=%s bytes=%s type=%s", _request_id(request), size, suffix)
+        sha256 = await run_in_threadpool(_sha256, temp_file_path)
+    except BaseException:
+        if temp_file_path:
+            with contextlib.suppress(OSError):
+                os.remove(temp_file_path)
+        raise
     finally:
         await file.close()
-        if temp_file_path and os.path.exists(temp_file_path):
-            os.remove(temp_file_path)
 
-    return {"status": "success", "filename": safe_name}
+    existing = app_db.find_by_hash(device_id, sha256)
+    if existing:
+        os.remove(temp_file_path)
+        return JSONResponse(
+            status_code=200,
+            content={"status": "duplicate", "filename": existing.file_name, "document": existing.as_dict()},
+        )
+
+    job_id = app_db.create_job(device_id, safe_name)
+    task = asyncio.create_task(_process_upload(job_id, device_id, safe_name, sha256, temp_file_path))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    logger.info("Queued upload request_id=%s job=%s bytes=%s type=%s", _request_id(request), job_id, size, suffix)
+    return {"status": "queued", "job_id": job_id, "filename": safe_name}
+
+
+@app.get("/api/upload/{job_id}")
+@limiter.exempt
+async def upload_status(job_id: str, device_id: str = Depends(current_device)):
+    job = app_db.get_job(device_id, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Upload not found.")
+    document = app_db.get_document(device_id, job["doc_id"]) if job["doc_id"] else None
+    return {
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "filename": job["file_name"],
+        "detail": job["detail"],
+        "document": document.as_dict() if document else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Documents
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/documents")
+async def list_documents(request: Request, device_id: str = Depends(current_device)):
+    return {
+        "documents": [d.as_dict() for d in app_db.list_documents(device_id)],
+        "max_documents": MAX_DOCUMENTS_PER_DEVICE,
+    }
+
+
+@app.delete("/api/documents/{doc_id}")
+@limiter.limit(settings.rate_limit_clear, key_func=device_rate_key)
+async def delete_document(request: Request, doc_id: str, device_id: str = Depends(current_device)):
+    if not app_db.get_document(device_id, doc_id):
+        raise HTTPException(status_code=404, detail="Document not found.")
+    await run_in_threadpool(store.delete_points, qdrant_client, device_id, doc_id)
+    app_db.delete_document(device_id, doc_id)
+    return {"status": "deleted", "doc_id": doc_id}
 
 
 @app.post("/api/clear")
 @limiter.limit(settings.rate_limit_clear, key_func=device_rate_key)
-async def clear(request: Request, device_id: str = Depends(require_device)):
-    collection = collection_name_for(device_id)
-    if await run_in_threadpool(qdrant_client.collection_exists, collection):
-        await run_in_threadpool(qdrant_client.delete_collection, collection_name=collection)
+async def clear(request: Request, device_id: str = Depends(current_device)):
+    await run_in_threadpool(store.delete_points, qdrant_client, device_id)
+    app_db.delete_documents(device_id)
     return {"status": "cleared"}

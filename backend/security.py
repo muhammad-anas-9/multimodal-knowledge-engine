@@ -12,9 +12,8 @@ import hmac
 import logging
 import os
 import secrets
-import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -196,11 +195,6 @@ def require_device(request: Request) -> str:
     return device_id
 
 
-def collection_name_for(device_id: str) -> str:
-    """Qdrant collection for a verified device id."""
-    return f"kb_{uuid.UUID(device_id).hex}"
-
-
 def device_rate_key(request: Request) -> str:
     """Rate-limit key: the verified device id, falling back to client IP."""
     device_id = _normalize_device_id(request.headers.get(DEVICE_ID_HEADER))
@@ -226,38 +220,6 @@ def validate_model(model_id: str) -> str:
             detail="That model isn't available. Please choose another model from the list.",
         )
     return model_id
-
-
-# ---------------------------------------------------------------------------
-# Server-side token budget (in memory; Phase 3 will persist it)
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class TokenLedger:
-    limit: int
-    _used: dict[str, int] = field(default_factory=dict)
-    _lock: threading.Lock = field(default_factory=threading.Lock)
-
-    def used(self, device_id: str) -> int:
-        with self._lock:
-            return self._used.get(device_id, 0)
-
-    def ensure_available(self, device_id: str) -> None:
-        if self.used(device_id) >= self.limit:
-            raise HTTPException(
-                status_code=403,
-                detail="You've reached the demo token limit for this device.",
-            )
-
-    def add(self, device_id: str, tokens: int) -> int:
-        with self._lock:
-            total = self._used.get(device_id, 0) + max(tokens, 0)
-            self._used[device_id] = total
-            return total
-
-
-token_ledger = TokenLedger(limit=settings.device_token_limit)
 
 
 # ---------------------------------------------------------------------------
