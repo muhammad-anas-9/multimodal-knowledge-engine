@@ -9,27 +9,42 @@ import {
   type DragEvent,
   type SetStateAction,
 } from 'react'
-import { Brain, ChevronDown, ChevronUp, FileText, UploadCloud, Trash2, Sparkles, Send, Loader2, X } from 'lucide-react'
+import {
+  AlertTriangle,
+  Brain,
+  ChevronDown,
+  ChevronUp,
+  FileText,
+  Loader2,
+  Mail,
+  Menu,
+  Send,
+  Sparkles,
+  Trash2,
+  UploadCloud,
+  X,
+} from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
-import { toast } from 'sonner'
+import remarkGfm from 'remark-gfm'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { Switch } from '@/components/ui/switch'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import {
-  ApiError,
-  checkReady,
-  clearKnowledgeBase,
-  deleteDocument,
-  listDocuments,
-  streamChatMessage,
-  uploadDocument,
-  type HistoryTurn,
-  type IndexedDocument,
-  type Source,
-  type UploadJob,
-} from '@/lib/api'
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog'
+import { SAMPLE_DOCUMENT, type KnowledgeBase } from '@/hooks/use-knowledge-base'
+import { ApiError, checkReady, streamChatMessage, type HistoryTurn, type Source } from '@/lib/api'
+import { cn } from '@/lib/utils'
 
 interface Message {
   id: string
@@ -45,12 +60,38 @@ interface Message {
 const HISTORY_MESSAGES = 6
 // Keep in sync with ALLOWED_UPLOAD_EXTENSIONS on the backend.
 const UPLOAD_ACCEPT = '.pdf,.docx,.pptx,.xlsx,.csv,.txt,.md,.html,.png,.jpg,.jpeg,.webp'
+// Where the "demo limit reached" message sends visitors. Set NEXT_PUBLIC_CONTACT_URL
+// at build time to a mailto:, LinkedIn or calendar link.
+const CONTACT_URL = process.env.NEXT_PUBLIC_CONTACT_URL || 'https://github.com/muhammad-anas-9'
 const MODEL_LABELS: Record<string, { label: string; dot: string }> = {
   'openai/gpt-oss-120b': { label: 'GPT-OSS 120B (Reasoning)', dot: 'bg-green-500' },
   'qwen/qwen3.8-27b': { label: 'Qwen 3.8 27B', dot: 'bg-amber-500' },
   'openai/gpt-oss-20b': { label: 'GPT-OSS 20B (Fast)', dot: 'bg-blue-500' },
   'allam-2-7b': { label: 'ALLaM 2 7B', dot: 'bg-violet-500' },
 }
+
+const SAMPLE_PROMPTS = [
+  'Summarize the Harbor & Bean 2026 annual report',
+  'Which quarter had the highest revenue, according to the chart?',
+  'How much of the revenue came from subscriptions?',
+  'What risks does the company expect in 2027?',
+]
+const DOCUMENT_PROMPTS = [
+  'Summarize my documents in five bullet points',
+  'What are the key numbers and dates in my documents?',
+  'Describe the charts and images in my documents',
+  'What questions can my documents answer?',
+]
+const DIRECT_PROMPTS = [
+  'Explain retrieval-augmented generation in simple terms',
+  'Compare vector search and keyword search in a table',
+  'Write a Python function that splits text into overlapping chunks',
+  'What makes a good embedding model?',
+]
+
+// Shared markdown styling for chat bubbles (needs @tailwindcss/typography).
+const MARKDOWN_CLASSES =
+  'prose prose-sm prose-invert max-w-none leading-relaxed prose-p:my-2 prose-headings:mb-2 prose-headings:mt-4 prose-headings:font-semibold first:prose-headings:mt-0 prose-li:my-0.5 prose-a:text-primary prose-strong:text-foreground prose-code:rounded prose-code:bg-muted prose-code:px-1 prose-code:py-0.5 prose-code:font-normal prose-code:before:content-none prose-code:after:content-none prose-pre:border prose-pre:border-border prose-pre:bg-background/60 [&_pre_code]:bg-transparent [&_pre_code]:p-0 prose-table:text-xs [&_table]:block [&_table]:overflow-x-auto prose-th:border prose-th:border-border prose-th:px-2 prose-th:py-1 prose-td:border prose-td:border-border prose-td:px-2 prose-td:py-1 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0'
 
 function newId() {
   return typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -72,6 +113,19 @@ function splitThinking(raw: string): { text: string; thoughts: string } {
 
 const errorMessage = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback)
 
+/** True at the md breakpoint and up, where the sidebar is always shown. */
+function useIsDesktop() {
+  const [isDesktop, setIsDesktop] = useState(true)
+  useEffect(() => {
+    const query = window.matchMedia('(min-width: 768px)')
+    const update = () => setIsDesktop(query.matches)
+    update()
+    query.addEventListener('change', update)
+    return () => query.removeEventListener('change', update)
+  }, [])
+  return isDesktop
+}
+
 type SetState<T> = Dispatch<SetStateAction<T>>
 
 interface SidebarProps {
@@ -82,8 +136,9 @@ interface SidebarProps {
   setSelectedModel: SetState<string>
   currentDeviceTokens: number
   tokenLimit: number
-  deviceId: string
-  onKnowledgeBaseCleared: () => void
+  knowledgeBase: KnowledgeBase
+  open: boolean
+  onClose: () => void
 }
 
 interface ChatAreaProps {
@@ -95,6 +150,8 @@ interface ChatAreaProps {
   setTokenLimit: SetState<number>
   deviceId: string
   resetSignal: number
+  knowledgeBase: KnowledgeBase
+  onOpenSidebar: () => void
 }
 
 export function Sidebar({
@@ -105,78 +162,33 @@ export function Sidebar({
   setSelectedModel,
   currentDeviceTokens,
   tokenLimit,
-  deviceId,
-  onKnowledgeBaseCleared,
+  knowledgeBase,
+  open,
+  onClose,
 }: SidebarProps) {
-  const [uploading, setUploading] = useState(false)
-  const [uploadStatus, setUploadStatus] = useState<UploadJob['status'] | null>(null)
+  const { documents, uploading, uploadStatus, uploadError, deletingId, clearing } = knowledgeBase
   const [dragging, setDragging] = useState(false)
-  const [clearing, setClearing] = useState(false)
-  const [documents, setDocuments] = useState<IndexedDocument[]>([])
-  const [deletingId, setDeletingId] = useState<string | null>(null)
-  const [uploadError, setUploadError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const isDesktop = useIsDesktop()
+  const isDrawer = !isDesktop
   const usagePercentage = tokenLimit > 0 ? currentDeviceTokens / tokenLimit : 0
 
+  // Close the mobile drawer with Escape, and stop the page behind it from scrolling.
   useEffect(() => {
-    if (!deviceId) return
-    listDocuments()
-      .then(setDocuments)
-      .catch((error) => console.error('Could not load documents:', error))
-  }, [deviceId])
+    if (!isDrawer || !open) return
+    const onKeyDown = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
+    document.addEventListener('keydown', onKeyDown)
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      document.body.style.overflow = previousOverflow
+    }
+  }, [isDrawer, open, onClose])
 
   const handleFileSelect = async (file: File) => {
-    if (uploading) return
-    setUploading(true)
-    setUploadError(null)
-    try {
-      if (!deviceId) throw new Error('Your session is still starting. Please try again in a moment.')
-      const result = await uploadDocument(file, setUploadStatus)
-      if (result.status === 'duplicate') {
-        toast.info(`${result.document.file_name} is already in your knowledge base.`)
-      } else {
-        toast.success(`${result.document.file_name} is indexed and ready.`)
-      }
-      setDocuments(await listDocuments())
-    } catch (error) {
-      const message = errorMessage(error, 'Upload failed. Please try again.')
-      setUploadError(message)
-      toast.error(message)
-    } finally {
-      setUploading(false)
-      setUploadStatus(null)
-      if (fileInputRef.current) fileInputRef.current.value = ''
-    }
-  }
-
-  const handleClearKnowledgeBase = async () => {
-    setClearing(true)
-    setUploadError(null)
-    try {
-      if (!deviceId) throw new Error('Your session is still starting. Please try again in a moment.')
-      await clearKnowledgeBase()
-      localStorage.removeItem('chat_history')
-      setDocuments([])
-      onKnowledgeBaseCleared()
-      toast.success('Knowledge base cleared.')
-    } catch (error) {
-      toast.error(errorMessage(error, 'Could not clear the knowledge base.'))
-    } finally {
-      setClearing(false)
-    }
-  }
-
-  const handleDeleteDocument = async (doc: IndexedDocument) => {
-    setDeletingId(doc.doc_id)
-    try {
-      await deleteDocument(doc.doc_id)
-      setDocuments((prev) => prev.filter((d) => d.doc_id !== doc.doc_id))
-      toast.success(`Removed ${doc.file_name}.`)
-    } catch (error) {
-      toast.error(errorMessage(error, 'Could not remove the document.'))
-    } finally {
-      setDeletingId(null)
-    }
+    await knowledgeBase.upload(file)
+    if (fileInputRef.current) fileInputRef.current.value = ''
   }
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -194,7 +206,7 @@ export function Sidebar({
   const uploadLabel = !uploading
     ? dragging
       ? 'Drop to upload'
-      : 'Upload Document'
+      : 'Upload document'
     : uploadStatus === 'processing'
       ? 'Reading and indexing...'
       : uploadStatus === 'queued'
@@ -202,158 +214,202 @@ export function Sidebar({
         : 'Uploading...'
 
   return (
-    <aside className="fixed left-0 top-0 z-40 flex h-screen w-72 flex-col border-r border-sidebar-border bg-sidebar">
-      {/* App Title */}
-      <div className="flex items-center gap-3 border-b border-sidebar-border px-5 py-5">
-        <div className="flex size-9 items-center justify-center rounded-lg bg-primary/10">
-          <Sparkles className="size-5 text-primary" />
-        </div>
-        <div>
-          <h1 className="text-sm font-semibold text-sidebar-foreground">Multimodal RAG Assistant</h1>
-          <p className="text-xs text-muted-foreground">Built by Anas</p>
-        </div>
-      </div>
-
-      {/* Controls Section */}
-      <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5">
-        {/* Model Switcher */}
-        <div className="space-y-2">
-          <label htmlFor="model-select" className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-            Model
-          </label>
-          <Select value={selectedModel} onValueChange={setSelectedModel}>
-            <SelectTrigger id="model-select" className="w-full bg-sidebar-accent border-sidebar-border">
-              <SelectValue placeholder="Select model" />
-            </SelectTrigger>
-            <SelectContent>
-              {models.map((id) => (
-                <SelectItem key={id} value={id}>
-                  <div className="flex items-center gap-2">
-                    <div className={`size-2 rounded-full ${MODEL_LABELS[id]?.dot ?? 'bg-muted-foreground'}`} />
-                    {MODEL_LABELS[id]?.label ?? id}
-                  </div>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+    <>
+      {isDrawer && open && (
+        <div className="fixed inset-0 z-30 bg-black/60 md:hidden" onClick={onClose} aria-hidden="true" />
+      )}
+      <aside
+        id="app-sidebar"
+        aria-label="Settings and documents"
+        inert={isDrawer && !open}
+        className={cn(
+          'fixed inset-y-0 left-0 z-40 flex h-dvh w-72 max-w-[85vw] flex-col border-r border-sidebar-border bg-sidebar transition-transform duration-200 ease-out motion-reduce:transition-none md:translate-x-0',
+          open ? 'translate-x-0 shadow-2xl md:shadow-none' : '-translate-x-full'
+        )}
+      >
+        {/* App Title */}
+        <div className="flex items-center gap-3 border-b border-sidebar-border px-5 py-5">
+          <div className="flex size-9 items-center justify-center rounded-lg bg-primary/10">
+            <Sparkles className="size-5 text-primary" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <h1 className="text-sm font-semibold text-sidebar-foreground">Multimodal RAG Assistant</h1>
+            <p className="text-xs text-muted-foreground">Built by Anas</p>
+          </div>
+          <Button variant="ghost" size="icon-sm" onClick={onClose} className="md:hidden" aria-label="Close menu">
+            <X />
+          </Button>
         </div>
 
-        {/* RAG Mode Toggle */}
-        <div className="space-y-2">
-          <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Knowledge Base</span>
-          <div className="flex items-center justify-between rounded-lg border border-sidebar-border bg-sidebar-accent px-4 py-3">
-            <label htmlFor="rag-switch" className="flex items-center gap-2">
-              <Brain className="size-4 text-primary" />
-              <span className="text-sm font-medium text-sidebar-foreground">RAG Mode</span>
+        {/* Controls Section */}
+        <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5">
+          {/* Model Switcher */}
+          <div className="space-y-2">
+            <label htmlFor="model-select" className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+              Model
             </label>
-            <Switch id="rag-switch" checked={ragEnabled} onCheckedChange={setRagEnabled} />
+            <Select value={selectedModel} onValueChange={setSelectedModel}>
+              <SelectTrigger id="model-select" className="w-full bg-sidebar-accent border-sidebar-border">
+                <SelectValue placeholder="Select model" />
+              </SelectTrigger>
+              <SelectContent>
+                {models.map((id) => (
+                  <SelectItem key={id} value={id}>
+                    <div className="flex items-center gap-2">
+                      <div className={`size-2 rounded-full ${MODEL_LABELS[id]?.dot ?? 'bg-muted-foreground'}`} />
+                      {MODEL_LABELS[id]?.label ?? id}
+                    </div>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
-          <p className="text-xs text-muted-foreground">
-            {ragEnabled ? 'Answers come from your documents, with sources.' : 'Chatting with the model directly.'}
-          </p>
-        </div>
 
-        {/* File Ingestion */}
-        <div className="space-y-2">
-          <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Documents</span>
-          <input
-            ref={fileInputRef}
-            id="file-upload"
-            type="file"
-            accept={UPLOAD_ACCEPT}
-            onChange={handleFileInputChange}
-            className="sr-only"
-            tabIndex={-1}
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            onDragOver={(e) => {
-              e.preventDefault()
-              setDragging(true)
-            }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={handleDrop}
-            disabled={uploading}
-            aria-describedby="upload-hint"
-            className={`group w-full cursor-pointer rounded-lg border-2 border-dashed px-4 py-6 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-wait ${
-              dragging
-                ? 'border-primary bg-sidebar-accent'
-                : 'border-sidebar-border bg-sidebar-accent/50 hover:border-primary/50 hover:bg-sidebar-accent'
-            }`}
-          >
-            {uploading ? (
-              <Loader2 className="mx-auto size-8 animate-spin text-primary" />
-            ) : (
-              <UploadCloud className="mx-auto size-8 text-muted-foreground transition-colors group-hover:text-primary" />
+          {/* RAG Mode Toggle */}
+          <div className="space-y-2">
+            <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Knowledge Base</span>
+            <div className="flex items-center justify-between rounded-lg border border-sidebar-border bg-sidebar-accent px-4 py-3">
+              <label htmlFor="rag-switch" className="flex items-center gap-2">
+                <Brain className="size-4 text-primary" />
+                <span className="text-sm font-medium text-sidebar-foreground">RAG Mode</span>
+              </label>
+              <Switch id="rag-switch" checked={ragEnabled} onCheckedChange={setRagEnabled} />
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {ragEnabled ? 'Answers come from your documents, with sources.' : 'Chatting with the model directly.'}
+            </p>
+          </div>
+
+          {/* File Ingestion */}
+          <div className="space-y-2">
+            <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Documents</span>
+            <input
+              ref={fileInputRef}
+              id="file-upload"
+              type="file"
+              accept={UPLOAD_ACCEPT}
+              onChange={handleFileInputChange}
+              className="sr-only"
+              tabIndex={-1}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              onDragOver={(e) => {
+                e.preventDefault()
+                setDragging(true)
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={handleDrop}
+              disabled={uploading}
+              aria-describedby="upload-hint"
+              className={`group w-full cursor-pointer rounded-lg border-2 border-dashed px-4 py-6 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-wait ${
+                dragging
+                  ? 'border-primary bg-sidebar-accent'
+                  : 'border-sidebar-border bg-sidebar-accent/50 hover:border-primary/50 hover:bg-sidebar-accent'
+              }`}
+            >
+              {uploading ? (
+                <Loader2 className="mx-auto size-8 animate-spin text-primary" />
+              ) : (
+                <UploadCloud className="mx-auto size-8 text-muted-foreground transition-colors group-hover:text-primary" />
+              )}
+              <p className="mt-2 text-sm font-medium text-sidebar-foreground">{uploadLabel}</p>
+              <p id="upload-hint" className="mt-1 text-xs text-muted-foreground">
+                Click or drop a file. PDF, Office, text or image, up to 20 MB.
+              </p>
+            </button>
+            {uploadError && (
+              <p role="alert" className="text-xs text-destructive">
+                {uploadError}
+              </p>
             )}
-            <p className="mt-2 text-sm font-medium text-sidebar-foreground">{uploadLabel}</p>
-            <p id="upload-hint" className="mt-1 text-xs text-muted-foreground">
-              Click or drop a file. PDF, Office, text or image, up to 20 MB.
-            </p>
-          </button>
-          {uploadError && (
-            <p role="alert" className="text-xs text-destructive">
-              {uploadError}
-            </p>
-          )}
-          {documents.length > 0 && (
-            <ul className="space-y-1" aria-label="Indexed documents">
-              {documents.map((doc) => (
-                <li
-                  key={doc.doc_id}
-                  className="flex items-center gap-2 rounded-md border border-sidebar-border bg-sidebar-accent/50 px-2 py-1.5 text-xs"
-                >
-                  <FileText className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className="flex-1 truncate text-sidebar-foreground" title={doc.file_name}>
-                    {doc.file_name}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteDocument(doc)}
-                    disabled={deletingId === doc.doc_id}
-                    aria-label={`Remove ${doc.file_name}`}
-                    className="rounded p-0.5 text-muted-foreground hover:text-destructive disabled:opacity-50"
+            {documents.length > 0 && (
+              <ul className="space-y-1" aria-label="Indexed documents">
+                {documents.map((doc) => (
+                  <li
+                    key={doc.doc_id}
+                    className="flex items-center gap-2 rounded-md border border-sidebar-border bg-sidebar-accent/50 px-2 py-1.5 text-xs"
                   >
-                    {deletingId === doc.doc_id ? <Loader2 className="size-3.5 animate-spin" /> : <X className="size-3.5" />}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-
-        {/* Clear Button */}
-        <Button
-          variant="outline"
-          onClick={handleClearKnowledgeBase}
-          disabled={clearing}
-          className="w-full border-destructive/50 text-destructive hover:bg-destructive/10 hover:text-destructive"
-        >
-          {clearing ? <Loader2 className="size-4 animate-spin mr-2" /> : <Trash2 className="size-4" />}
-          {clearing ? 'Clearing...' : 'Clear Knowledge Base'}
-        </Button>
-      </div>
-
-      {/* Usage */}
-      <div className="border-t border-sidebar-border px-5 py-5">
-        <div className="space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Device Usage</span>
-            <span className="text-xs font-mono text-primary">{Math.round(usagePercentage * 100)}%</span>
+                    <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+                    <span className="flex-1 truncate text-sidebar-foreground" title={doc.file_name}>
+                      {doc.file_name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => knowledgeBase.remove(doc)}
+                      disabled={deletingId === doc.doc_id}
+                      aria-label={`Remove ${doc.file_name}`}
+                      className="rounded p-0.5 text-muted-foreground hover:text-destructive disabled:opacity-50"
+                    >
+                      {deletingId === doc.doc_id ? <Loader2 className="size-3.5 animate-spin" /> : <X className="size-3.5" />}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
-          <Progress value={Math.min(usagePercentage * 100, 100)} className="h-2" aria-label="Token usage" />
-          <p className="text-xs text-muted-foreground">
-            <span className="font-mono text-sidebar-foreground">{currentDeviceTokens.toLocaleString()}</span> /{' '}
-            {tokenLimit.toLocaleString()} Tokens
-          </p>
-          {usagePercentage >= 0.85 && usagePercentage < 1.0 && (
-            <p className="text-xs text-amber-600 font-medium">⚠️ Approaching limit</p>
-          )}
-          {usagePercentage >= 1.0 && <p className="text-xs text-destructive font-medium">🚨 Limit reached</p>}
+
+          {/* Clear Button, behind a confirmation because it can't be undone */}
+          <AlertDialog>
+            <AlertDialogTrigger asChild>
+              <Button
+                variant="outline"
+                disabled={clearing}
+                className="w-full border-destructive/50 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              >
+                {clearing ? <Loader2 className="size-4 animate-spin" /> : <Trash2 className="size-4" />}
+                {clearing ? 'Clearing...' : 'Clear knowledge base'}
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Clear your knowledge base?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  {documents.length > 0
+                    ? `This deletes ${documents.length === 1 ? 'your document' : `all ${documents.length} of your documents`} and your chat history. It can't be undone.`
+                    : "This deletes your chat history. It can't be undone."}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogAction
+                  onClick={() => void knowledgeBase.clear()}
+                  className="bg-destructive text-white hover:bg-destructive/90"
+                >
+                  Clear everything
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
         </div>
-      </div>
-    </aside>
+
+        {/* Usage */}
+        <div className="border-t border-sidebar-border px-5 py-5">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Device Usage</span>
+              <span className="text-xs font-mono text-primary">{Math.round(usagePercentage * 100)}%</span>
+            </div>
+            <Progress value={Math.min(usagePercentage * 100, 100)} className="h-2" aria-label="Token usage" />
+            <p className="text-xs text-muted-foreground">
+              <span className="font-mono text-sidebar-foreground">{currentDeviceTokens.toLocaleString()}</span> /{' '}
+              {tokenLimit.toLocaleString()} Tokens
+            </p>
+            {usagePercentage >= 0.85 && usagePercentage < 1.0 && (
+              <p className="flex items-center gap-1.5 text-xs font-medium text-amber-400">
+                <AlertTriangle className="size-3.5" /> Approaching the demo limit
+              </p>
+            )}
+            {usagePercentage >= 1.0 && (
+              <p className="flex items-center gap-1.5 text-xs font-medium text-destructive">
+                <AlertTriangle className="size-3.5" /> Demo limit reached
+              </p>
+            )}
+          </div>
+        </div>
+      </aside>
+    </>
   )
 }
 
@@ -366,6 +422,8 @@ export function ChatArea({
   setTokenLimit,
   deviceId,
   resetSignal,
+  knowledgeBase,
+  onOpenSidebar,
 }: ChatAreaProps) {
   const [messages, setMessages] = useState<Message[]>([])
   const [inputValue, setInputValue] = useState('')
@@ -426,11 +484,11 @@ export function ChatArea({
   const updateMessage = (id: string, patch: (m: Message) => Partial<Message>) =>
     setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch(m) } : m)))
 
-  const handleSendMessage = async () => {
-    if (loading || !inputValue.trim()) return
+  const handleSendMessage = async (text: string = inputValue) => {
+    if (loading || !text.trim()) return
 
     if (currentDeviceTokens >= tokenLimit) {
-      setError(`🚨 Demo limit reached! You have used the ${tokenLimit.toLocaleString()} token limit for this device.`)
+      setError(`Demo limit reached: this device has used its ${tokenLimit.toLocaleString()} tokens.`)
       return
     }
     if (!deviceId) {
@@ -438,7 +496,7 @@ export function ChatArea({
       return
     }
 
-    const userMessage = inputValue.trim()
+    const userMessage = text.trim()
     const history: HistoryTurn[] = messages
       .filter((m) => !m.pending && m.content)
       .slice(-HISTORY_MESSAGES)
@@ -485,7 +543,7 @@ export function ChatArea({
       setMessages((prev) => prev.filter((m) => m.id !== assistantId || m.content))
       updateMessage(assistantId, () => ({ pending: false }))
       const message = errorMessage(err, 'Something went wrong. Please try again.')
-      setError(`⚠️ ${message}`)
+      setError(message)
       if (err instanceof ApiError && err.status === 403) setCurrentDeviceTokens(tokenLimit)
     } finally {
       setLoading(false)
@@ -498,14 +556,26 @@ export function ChatArea({
   const waitingForFirstToken = loading && lastMessage?.pending && !lastMessage.content
 
   return (
-    <main className="ml-72 flex h-screen flex-col">
+    <main className="flex h-dvh flex-col md:ml-72">
       {/* Header */}
-      <header className="flex items-center justify-between border-b border-border px-6 py-4">
-        <div>
-          <h2 className="text-lg font-semibold text-foreground">Multimodal Chat</h2>
-          <p className="text-sm text-muted-foreground">Interact with your documents using AI</p>
+      <header className="flex items-center justify-between gap-3 border-b border-border px-4 py-3 md:px-6 md:py-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={onOpenSidebar}
+            className="-ml-2 md:hidden"
+            aria-label="Open menu"
+            aria-controls="app-sidebar"
+          >
+            <Menu className="size-5" />
+          </Button>
+          <div className="min-w-0">
+            <h2 className="truncate text-base font-semibold text-foreground md:text-lg">Multimodal Chat</h2>
+            <p className="hidden text-sm text-muted-foreground sm:block">Interact with your documents using AI</p>
+          </div>
         </div>
-        <div className="flex items-center gap-2" role="status" aria-live="polite">
+        <div className="flex shrink-0 items-center gap-2" role="status" aria-live="polite">
           <div
             className={`size-2 rounded-full ${
               apiReady === null ? 'bg-muted-foreground' : apiReady ? 'animate-pulse bg-green-500' : 'bg-destructive'
@@ -519,60 +589,65 @@ export function ChatArea({
 
       {/* Error Banner */}
       {error && (
-        <div role="alert" className="border-b border-destructive/20 bg-destructive/10 px-6 py-3 text-sm text-destructive">
+        <div role="alert" className="border-b border-destructive/20 bg-destructive/10 px-4 py-3 text-sm text-destructive md:px-6">
           {error}
         </div>
       )}
 
       {/* Chat Messages */}
-      <div className="flex-1 overflow-y-auto px-6 py-6">
-        <div className="mx-auto max-w-3xl space-y-6" aria-live="polite">
-          {messages.length === 0 && (
-            <div className="flex h-full items-center justify-center">
-              <div className="text-center">
-                <Brain className="mx-auto size-12 text-muted-foreground/50 mb-3" />
-                <p className="text-muted-foreground">Start a conversation or upload documents to begin.</p>
-              </div>
-            </div>
-          )}
-
-          {messages.map((msg) =>
-            msg.role === 'user' ? (
-              <div key={msg.id} className="flex justify-end">
-                <div className="max-w-md rounded-2xl rounded-br-md bg-secondary px-4 py-3">
-                  <div className="prose prose-invert text-sm text-secondary-foreground whitespace-pre-wrap">
-                    <ReactMarkdown>{msg.content}</ReactMarkdown>
+      <div className="flex-1 overflow-y-auto px-4 py-6 md:px-6">
+        {messages.length === 0 ? (
+          <EmptyState
+            ragEnabled={ragEnabled}
+            knowledgeBase={knowledgeBase}
+            disabled={loading || isLimitReached}
+            onPrompt={(prompt) => void handleSendMessage(prompt)}
+          />
+        ) : (
+          <div className="mx-auto max-w-3xl space-y-6" aria-live="polite">
+            {messages.map((msg) =>
+              msg.role === 'user' ? (
+                <div key={msg.id} className="flex justify-end">
+                  <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-secondary px-4 py-3 text-sm leading-relaxed text-secondary-foreground sm:max-w-md">
+                    {msg.content}
                   </div>
                 </div>
-              </div>
-            ) : msg.pending && !msg.content && !msg.thoughtProcess ? null : (
-              <div key={msg.id} className="flex justify-start">
-                <AssistantMessage message={msg} />
-              </div>
-            )
-          )}
+              ) : msg.pending && !msg.content && !msg.thoughtProcess ? null : (
+                <div key={msg.id} className="flex justify-start">
+                  <AssistantMessage message={msg} />
+                </div>
+              )
+            )}
 
-          {waitingForFirstToken && !lastMessage?.thoughtProcess && (
-            <div className="flex justify-start">
-              <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
-                <Loader2 className="size-4 animate-spin" />
-                <span>{ragEnabled ? 'Searching your documents...' : 'Thinking...'}</span>
+            {waitingForFirstToken && !lastMessage?.thoughtProcess && (
+              <div className="flex justify-start">
+                <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
+                  <Loader2 className="size-4 animate-spin" />
+                  <span>{ragEnabled ? 'Searching your documents...' : 'Thinking...'}</span>
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
-          <div ref={messagesEndRef} />
-        </div>
+            <div ref={messagesEndRef} />
+          </div>
+        )}
       </div>
 
       {/* Input Area */}
-      <div className="sticky bottom-0 border-t border-border bg-background px-6 py-4">
+      <div className="sticky bottom-0 border-t border-border bg-background px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6 md:py-4">
         <div className="mx-auto max-w-3xl">
           {isLimitReached && (
-            <div className="mb-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2">
-              <p className="text-sm text-destructive font-medium">
-                🚨 Portfolio Demo Limit Reached! To explore further, let&apos;s schedule an interview.
-              </p>
+            <div className="mb-3 flex flex-col gap-3 rounded-lg border border-primary/30 bg-primary/10 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p className="text-sm font-medium text-foreground">You&apos;ve reached the demo limit for this device.</p>
+                <p className="text-xs text-muted-foreground">Want to see more, or hear how it was built?</p>
+              </div>
+              <Button asChild size="sm" className="shrink-0">
+                <a href={CONTACT_URL} target="_blank" rel="noopener noreferrer">
+                  <Mail />
+                  Get in touch
+                </a>
+              </Button>
             </div>
           )}
           <div className="flex items-end gap-3 rounded-xl border border-border bg-card px-4 py-3">
@@ -605,7 +680,7 @@ export function ChatArea({
               <span className="sr-only">Send message</span>
             </Button>
           </div>
-          <p className="mt-2 text-center text-xs text-muted-foreground">Enter to send, Shift+Enter for a new line</p>
+          <p className="mt-2 hidden text-center text-xs text-muted-foreground sm:block">Enter to send, Shift+Enter for a new line</p>
         </div>
       </div>
     </main>
@@ -619,7 +694,7 @@ function AssistantMessage({ message }: { message: Message }) {
   const sources = message.sources ?? []
 
   return (
-    <div className="max-w-2xl space-y-3">
+    <div className="min-w-0 max-w-full space-y-3 sm:max-w-2xl">
       {message.thoughtProcess && (
         <Collapsible open={thoughtsOpen} onOpenChange={setThoughtsOpen}>
           <CollapsibleTrigger asChild>
@@ -640,8 +715,8 @@ function AssistantMessage({ message }: { message: Message }) {
       )}
       {message.content && (
         <div className="rounded-2xl rounded-bl-md border border-border bg-card px-4 py-3">
-          <div className="prose prose-invert text-sm leading-relaxed text-card-foreground">
-            <ReactMarkdown>{message.content}</ReactMarkdown>
+          <div className={cn(MARKDOWN_CLASSES, 'text-card-foreground')}>
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
             {message.pending && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-primary align-middle" />}
           </div>
         </div>
@@ -680,6 +755,88 @@ function AssistantMessage({ message }: { message: Message }) {
           </CollapsibleContent>
         </Collapsible>
       )}
+    </div>
+  )
+}
+
+function EmptyState({
+  ragEnabled,
+  knowledgeBase,
+  disabled,
+  onPrompt,
+}: {
+  ragEnabled: boolean
+  knowledgeBase: KnowledgeBase
+  disabled: boolean
+  onPrompt: (prompt: string) => void
+}) {
+  const { documents, uploading, uploadingName } = knowledgeBase
+  const hasSample = documents.some((doc) => doc.file_name === SAMPLE_DOCUMENT.fileName)
+  const loadingSample = uploading && uploadingName === SAMPLE_DOCUMENT.fileName
+  const needsDocument = ragEnabled && documents.length === 0
+  const prompts = !ragEnabled ? DIRECT_PROMPTS : hasSample ? SAMPLE_PROMPTS : DOCUMENT_PROMPTS
+
+  return (
+    <div className="flex min-h-full items-center justify-center">
+      <div className="w-full max-w-2xl py-6 text-center">
+        <div className="mx-auto mb-4 flex size-12 items-center justify-center rounded-xl bg-primary/10">
+          <Sparkles className="size-6 text-primary" />
+        </div>
+        <h3 className="text-xl font-semibold text-foreground">
+          {ragEnabled ? 'Ask questions about your documents' : 'Chat with the model'}
+        </h3>
+        <p className="mx-auto mt-2 max-w-md text-sm text-muted-foreground">
+          {ragEnabled
+            ? 'Upload a PDF, Office file or image and get answers grounded in it, with page numbers and the images it used.'
+            : 'RAG mode is off, so answers come straight from the model without your documents.'}
+        </p>
+
+        {needsDocument ? (
+          <div className="mx-auto mt-6 max-w-md rounded-xl border border-border bg-card p-5 text-left">
+            <div className="flex items-start gap-3">
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10">
+                <FileText className="size-4 text-primary" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-foreground">No document handy?</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Try a short sample: a fictional coffee company&apos;s annual report with a table and a revenue chart.
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 flex flex-col gap-2 sm:flex-row">
+              <Button onClick={() => void knowledgeBase.uploadSample()} disabled={uploading} className="flex-1">
+                {loadingSample ? <Loader2 className="animate-spin" /> : <Sparkles />}
+                {loadingSample ? 'Indexing the sample...' : 'Try the sample report'}
+              </Button>
+              <Button variant="outline" asChild className="flex-1">
+                <a href={SAMPLE_DOCUMENT.url} target="_blank" rel="noopener noreferrer">
+                  <FileText />
+                  Preview it
+                </a>
+              </Button>
+            </div>
+            <p className="mt-3 text-xs text-muted-foreground">
+              Or upload your own from the <span className="hidden md:inline">sidebar</span>
+              <span className="md:hidden">menu</span>.
+            </p>
+          </div>
+        ) : (
+          <div className="mt-6 grid gap-2 text-left sm:grid-cols-2">
+            {prompts.map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                onClick={() => onPrompt(prompt)}
+                disabled={disabled}
+                className="rounded-xl border border-border bg-card px-4 py-3 text-left text-sm text-card-foreground transition-colors hover:border-primary/50 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {prompt}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   )
 }

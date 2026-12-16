@@ -1,7 +1,8 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Sidebar, ChatArea } from '@/components/nexus-dashboard'
+import { useKnowledgeBase } from '@/hooks/use-knowledge-base'
 import { getDeviceSession, getModels, getUsage } from '@/lib/api'
 
 const FALLBACK_MODELS = ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'allam-2-7b']
@@ -14,6 +15,11 @@ export default function Home() {
   const [tokenLimit, setTokenLimit] = useState(50000)
   const [resetSignal, setResetSignal] = useState(0)
   const [deviceId, setDeviceId] = useState('')
+  // The sidebar is always visible on desktop; on small screens it's a drawer.
+  const [sidebarOpen, setSidebarOpen] = useState(false)
+
+  const handleCleared = useCallback(() => setResetSignal((prev) => prev + 1), [])
+  const knowledgeBase = useKnowledgeBase(deviceId, handleCleared)
 
   useEffect(() => {
     let cancelled = false
@@ -44,7 +50,7 @@ export default function Home() {
   }, [])
 
   return (
-    <div className="min-h-screen bg-background">
+    <div className="min-h-dvh bg-background">
       <Sidebar
         models={models}
         ragEnabled={ragEnabled}
@@ -53,8 +59,9 @@ export default function Home() {
         setSelectedModel={setSelectedModel}
         currentDeviceTokens={currentDeviceTokens}
         tokenLimit={tokenLimit}
-        deviceId={deviceId}
-        onKnowledgeBaseCleared={() => setResetSignal((prev) => prev + 1)}
+        knowledgeBase={knowledgeBase}
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
       />
       <ChatArea
         ragEnabled={ragEnabled}
@@ -65,6 +72,8 @@ export default function Home() {
         setTokenLimit={setTokenLimit}
         deviceId={deviceId}
         resetSignal={resetSignal}
+        knowledgeBase={knowledgeBase}
+        onOpenSidebar={() => setSidebarOpen(true)}
       />
     </div>
   )
