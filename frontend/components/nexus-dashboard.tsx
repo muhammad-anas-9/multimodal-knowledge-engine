@@ -18,8 +18,10 @@ import {
   Loader2,
   Mail,
   Menu,
+  Mic,
   Send,
   Sparkles,
+  Square,
   Trash2,
   UploadCloud,
   X,
@@ -43,6 +45,7 @@ import {
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog'
 import { SAMPLE_DOCUMENT, type KnowledgeBase } from '@/hooks/use-knowledge-base'
+import { useVoiceInput } from '@/hooks/use-voice-input'
 import { ApiError, checkReady, streamChatMessage, type HistoryTurn, type Source } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
@@ -111,6 +114,8 @@ function splitThinking(raw: string): { text: string; thoughts: string } {
   }
 }
 
+const formatSeconds = (total: number) => `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
+
 const errorMessage = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback)
 
 /** True at the md breakpoint and up, where the sidebar is always shown. */
@@ -151,6 +156,8 @@ interface ChatAreaProps {
   deviceId: string
   resetSignal: number
   knowledgeBase: KnowledgeBase
+  /** Longest voice question in seconds, or null when voice is off. */
+  voiceMaxSeconds: number | null
   onOpenSidebar: () => void
 }
 
@@ -423,6 +430,7 @@ export function ChatArea({
   deviceId,
   resetSignal,
   knowledgeBase,
+  voiceMaxSeconds,
   onOpenSidebar,
 }: ChatAreaProps) {
   const [messages, setMessages] = useState<Message[]>([])
@@ -433,6 +441,12 @@ export function ChatArea({
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const hasInitializedResetRef = useRef(false)
+  // The text lands in the box, not in the chat, so mistakes can be fixed first.
+  const voice = useVoiceInput(voiceMaxSeconds, (text) => {
+    setInputValue((current) => (current.trim() ? `${current.trimEnd()} ${text}` : text))
+    requestAnimationFrame(() => inputRef.current?.focus())
+  })
+  const recording = voice.state === 'recording'
 
   useEffect(() => {
     const savedChat = localStorage.getItem('chat_history')
@@ -473,13 +487,21 @@ export function ChatArea({
     setMessages([])
   }, [resetSignal])
 
-  // Auto-grow the textarea up to a few lines.
+  const cancelVoice = voice.cancel
+  useEffect(() => {
+    if (!recording) return
+    const onKeyDown = (e: KeyboardEvent) => e.key === 'Escape' && cancelVoice()
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [recording, cancelVoice])
+
+  // Auto-grow the textarea up to a few lines. Recording controls make it narrower.
   useEffect(() => {
     const el = inputRef.current
     if (!el) return
     el.style.height = 'auto'
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`
-  }, [inputValue])
+  }, [inputValue, recording])
 
   const updateMessage = (id: string, patch: (m: Message) => Partial<Message>) =>
     setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch(m) } : m)))
@@ -670,6 +692,37 @@ export function ChatArea({
               disabled={isLimitReached}
               className="max-h-40 flex-1 resize-none bg-transparent py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none disabled:opacity-50"
             />
+            {recording && (
+              <>
+                <span className="flex h-9 shrink-0 items-center gap-2 font-mono text-xs text-muted-foreground" aria-hidden="true">
+                  <span className="size-2 animate-pulse rounded-full bg-destructive motion-reduce:animate-none" />
+                  {formatSeconds(voice.seconds)}
+                  <span className="hidden sm:inline">/ {formatSeconds(voiceMaxSeconds ?? 0)}</span>
+                </span>
+                <Button variant="ghost" size="icon" onClick={voice.cancel} className="size-9 shrink-0" aria-label="Cancel recording">
+                  <X className="size-4" />
+                </Button>
+              </>
+            )}
+            {voice.available && (
+              <Button
+                variant={recording ? 'destructive' : 'ghost'}
+                size="icon"
+                onClick={() => (recording ? voice.stop() : void voice.start())}
+                disabled={!recording && (voice.state !== 'idle' || voice.paused || isLimitReached || !deviceId)}
+                className="size-9 shrink-0"
+                aria-label={recording ? 'Stop recording' : 'Ask by voice'}
+                title={recording ? 'Stop recording' : 'Ask by voice'}
+              >
+                {recording ? (
+                  <Square className="size-4 fill-current" />
+                ) : voice.state === 'idle' ? (
+                  <Mic className="size-4" />
+                ) : (
+                  <Loader2 className="size-4 animate-spin" />
+                )}
+              </Button>
+            )}
             <Button
               size="icon"
               onClick={() => void handleSendMessage()}
@@ -680,7 +733,19 @@ export function ChatArea({
               <span className="sr-only">Send message</span>
             </Button>
           </div>
-          <p className="mt-2 hidden text-center text-xs text-muted-foreground sm:block">Enter to send, Shift+Enter for a new line</p>
+          <div role="status" className="text-center text-xs">
+            {voice.error ? (
+              <p className="mt-2 text-amber-400">{voice.error}</p>
+            ) : voice.state === 'starting' ? (
+              <p className="mt-2 text-muted-foreground">Allow microphone access to start recording.</p>
+            ) : recording ? (
+              <p className="mt-2 text-muted-foreground">Listening. Your recording is sent to Groq to be turned into text.</p>
+            ) : voice.state === 'transcribing' ? (
+              <p className="mt-2 text-muted-foreground">Turning your recording into text...</p>
+            ) : (
+              <p className="mt-2 hidden text-muted-foreground sm:block">Enter to send, Shift+Enter for a new line</p>
+            )}
+          </div>
         </div>
       </div>
     </main>
