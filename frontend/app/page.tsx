@@ -15,6 +15,7 @@ export default function Home() {
   const [tokenLimit, setTokenLimit] = useState(50000)
   const [resetSignal, setResetSignal] = useState(0)
   const [deviceId, setDeviceId] = useState('')
+  const [voiceMaxSeconds, setVoiceMaxSeconds] = useState<number | null>(null)
   // The sidebar is always visible on desktop; on small screens it's a drawer.
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
@@ -25,8 +26,10 @@ export default function Home() {
     let cancelled = false
     // The server owns the model allowlist, so the dropdown can't drift from it.
     getModels()
-      .then(({ models, default: defaultModel }) => {
-        if (cancelled || models.length === 0) return
+      .then(({ models, default: defaultModel, voice_max_seconds }) => {
+        if (cancelled) return
+        setVoiceMaxSeconds(voice_max_seconds ?? null)
+        if (models.length === 0) return
         setModels(models)
         setSelectedModel((current) => (models.includes(current) ? current : defaultModel))
       })
@@ -73,6 +76,7 @@ export default function Home() {
         deviceId={deviceId}
         resetSignal={resetSignal}
         knowledgeBase={knowledgeBase}
+        voiceMaxSeconds={voiceMaxSeconds}
         onOpenSidebar={() => setSidebarOpen(true)}
       />
     </div>
