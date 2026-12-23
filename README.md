@@ -9,6 +9,12 @@ PDFs) are described by a Groq vision model (`VISION_MODEL`, default
 `qwen/qwen3.8-27b`). The descriptions are indexed next to the page text, so
 questions about a chart find it, and the answer shows the image as a source.
 
+**Voice:** tap the mic, ask out loud, and the text appears in the chat box to
+check before sending. Recordings go to Whisper on Groq and aren't stored by the
+app. The default limits stay inside Groq's Free plan; when they run out, voice
+pauses with a message and typing keeps working. Browsers only allow the
+microphone on HTTPS or `localhost`.
+
 - **Backend:** FastAPI (`backend/`)
 - **Frontend:** Next.js + React + Tailwind (`frontend/`)
 - **Vector DB:** Qdrant (server, Qdrant Cloud, or embedded)
@@ -25,6 +31,7 @@ Browser ──▶ POST /api/session        device id + signed token (stored in l
                                      → drop chunks under the similarity cutoff
                                      → one Groq call with numbered excerpts + recent history
                                      → answer streamed as SSE, then sources and token usage
+        ──▶ POST /api/transcribe     voice question → text (nothing stored, not sent to chat yet)
         ──▶ GET  /api/documents, DELETE /api/documents/{id}, POST /api/clear
 ```
 
@@ -102,7 +109,7 @@ CI runs the same checks on every push and pull request
 
 ```
 backend/    FastAPI app: main.py (routes), rag.py (prompting/retrieval), ingest.py (parsing),
-            vision.py (image descriptions), store.py (Qdrant), db.py (SQLite),
+            vision.py (image descriptions), voice.py (speech to text), store.py (Qdrant), db.py (SQLite),
             security.py (sessions, limits, uploads)
 frontend/   Next.js app: app/page.tsx, components/nexus-dashboard.tsx, lib/api.ts
 legacy/     The original Streamlit prototype and scripts (not used)

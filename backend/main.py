@@ -40,6 +40,7 @@ import ingest  # noqa: E402
 import rag  # noqa: E402
 import store  # noqa: E402
 import vision  # noqa: E402
+import voice  # noqa: E402
 from security import (  # noqa: E402
     DEVICE_ID_HEADER,
     DEVICE_TOKEN_HEADER,
@@ -356,7 +357,12 @@ async def ready():
 
 @app.get("/api/models")
 async def list_models(request: Request):
-    return {"models": list(settings.allowed_models), "default": settings.default_model}
+    return {
+        "models": list(settings.allowed_models),
+        "default": settings.default_model,
+        # Seconds a voice question may last; null hides the mic button.
+        "voice_max_seconds": voice.MAX_SECONDS if voice.enabled() else None,
+    }
 
 
 @app.post("/api/session")
@@ -466,6 +472,30 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Request-ID": request_id},
     )
+
+
+# ---------------------------------------------------------------------------
+# Voice: a short recording in, its text out. Nothing is stored; the client puts
+# the text in the chat box so it can be edited before it's sent.
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/transcribe")
+async def transcribe(request: Request, file: UploadFile = File(...), device_id: str = Depends(current_device)):
+    if not voice.enabled():
+        raise HTTPException(status_code=404, detail="Voice questions are turned off.")
+    app_db.ensure_available(device_id)
+    try:
+        audio = await file.read(voice.MAX_AUDIO_BYTES + 1)
+    finally:
+        await file.close()
+    if len(audio) > voice.MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail=f"That recording is too long. The limit is {voice.MAX_SECONDS} seconds.")
+    voice.audio_type(audio)  # reject anything that isn't audio before it costs a request
+    voice.spend_allowance(limiter.limiter, device_rate_key(request), ip_rate_key(request))
+    text = await run_in_threadpool(voice.transcribe, audio)
+    logger.info("Transcribed request_id=%s bytes=%s chars=%s", _request_id(request), len(audio), len(text))
+    return {"text": text}
 
 
 # ---------------------------------------------------------------------------
