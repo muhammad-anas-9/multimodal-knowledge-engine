@@ -66,12 +66,15 @@ export interface UsageResponse {
 export class ApiError extends Error {
   status: number;
   requestId?: string;
+  /** Seconds to wait, when the server sent Retry-After. */
+  retryAfter?: number;
 
-  constructor(message: string, status: number, requestId?: string) {
+  constructor(message: string, status: number, requestId?: string, retryAfter?: number) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.requestId = requestId;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -92,7 +95,8 @@ async function toApiError(response: Response): Promise<ApiError> {
         ? "You're sending requests too quickly. Please wait a moment and try again."
         : `Request failed (HTTP ${response.status}).`;
   }
-  return new ApiError(detail, response.status, requestId);
+  const retryAfter = Number(response.headers.get("Retry-After")) || undefined;
+  return new ApiError(detail, response.status, requestId, retryAfter);
 }
 
 // ---------------------------------------------------------------------------
@@ -237,12 +241,22 @@ export async function streamChatMessage(
 export interface ModelsResponse {
   models: string[];
   default: string;
+  /** Longest voice question in seconds. Null (or missing on older servers) hides the mic. */
+  voice_max_seconds?: number | null;
 }
 
 export async function getModels(): Promise<ModelsResponse> {
   const response = await fetch(`${API_BASE}/api/models`);
   if (!response.ok) throw await toApiError(response);
   return response.json();
+}
+
+/** Turn a short recording into text. Resolves with "" when no speech was heard. */
+export async function transcribeAudio(audio: Blob): Promise<string> {
+  const formData = new FormData();
+  formData.append("file", audio, "voice");
+  const response = await deviceFetch("/api/transcribe", { method: "POST", body: formData });
+  return (await response.json()).text;
 }
 
 /** True when the API is up and ready to answer. */
