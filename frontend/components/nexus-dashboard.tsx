@@ -92,9 +92,19 @@ const DIRECT_PROMPTS = [
   'What makes a good embedding model?',
 ]
 
-// Shared markdown styling for chat bubbles (needs @tailwindcss/typography).
-const MARKDOWN_CLASSES =
-  'prose prose-sm prose-invert max-w-none leading-relaxed prose-p:my-2 prose-headings:mb-2 prose-headings:mt-4 prose-headings:font-semibold first:prose-headings:mt-0 prose-li:my-0.5 prose-a:text-primary prose-strong:text-foreground prose-code:rounded prose-code:bg-muted prose-code:px-1 prose-code:py-0.5 prose-code:font-normal prose-code:before:content-none prose-code:after:content-none prose-pre:border prose-pre:border-border prose-pre:bg-background/60 [&_pre_code]:bg-transparent [&_pre_code]:p-0 prose-table:text-xs [&_table]:block [&_table]:overflow-x-auto prose-th:border prose-th:border-border prose-th:px-2 prose-th:py-1 prose-td:border prose-td:border-border prose-td:px-2 prose-td:py-1 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0'
+// Typography for answers (needs @tailwindcss/typography): body text a little larger than
+// the controls around it, headings close to body size, and tables with row lines only.
+const MARKDOWN_CLASSES = cn(
+  'prose prose-invert max-w-none break-words text-[15px] leading-7 text-foreground/90',
+  'prose-p:my-3 prose-strong:font-semibold prose-strong:text-foreground prose-a:text-primary prose-hr:my-5 prose-hr:border-border',
+  'prose-headings:mb-2 prose-headings:mt-6 prose-headings:font-semibold prose-headings:text-foreground prose-h1:text-lg prose-h2:text-base prose-h3:text-[15px]',
+  'prose-ul:my-3 prose-ol:my-3 prose-ul:pl-5 prose-ol:pl-5 prose-li:my-1.5 prose-li:pl-1 prose-li:marker:text-muted-foreground',
+  'prose-code:rounded prose-code:bg-muted prose-code:px-1 prose-code:py-0.5 prose-code:font-normal prose-code:before:content-none prose-code:after:content-none',
+  'prose-pre:border prose-pre:border-border prose-pre:bg-card [&_pre_code]:bg-transparent [&_pre_code]:p-0',
+  '[&_table]:block [&_table]:w-fit [&_table]:max-w-full [&_table]:overflow-x-auto prose-table:my-4 prose-table:text-sm prose-table:leading-6',
+  'prose-thead:border-border prose-tr:border-border prose-th:py-2 prose-th:pr-6 prose-th:pl-0 prose-th:text-left prose-th:font-medium prose-th:text-muted-foreground prose-td:min-w-28 prose-td:py-2 prose-td:pr-6 prose-td:pl-0 prose-td:align-top',
+  '[&>*:first-child]:mt-0 [&>*:last-child]:mb-0'
+)
 
 function newId() {
   return typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -759,14 +769,14 @@ function AssistantMessage({ message }: { message: Message }) {
   const sources = message.sources ?? []
 
   return (
-    <div className="min-w-0 max-w-full space-y-3 sm:max-w-2xl">
+    <div className="w-full min-w-0 space-y-3">
       {message.thoughtProcess && (
         <Collapsible open={thoughtsOpen} onOpenChange={setThoughtsOpen}>
           <CollapsibleTrigger asChild>
-            <button className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-muted">
-              {message.pending && !message.content ? <Loader2 className="size-4 animate-spin" /> : <Brain className="size-4" />}
-              {message.pending && !message.content ? 'Thinking...' : 'AI Thought Process'}
-              {thoughtsOpen ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+            <button className="-ml-2 flex items-center gap-2 rounded-lg px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted">
+              {message.pending && !message.content ? <Loader2 className="size-3.5 animate-spin" /> : <Brain className="size-3.5" />}
+              {message.pending && !message.content ? 'Thinking...' : 'Thought process'}
+              {thoughtsOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
             </button>
           </CollapsibleTrigger>
           <CollapsibleContent className="mt-2">
@@ -779,11 +789,9 @@ function AssistantMessage({ message }: { message: Message }) {
         </Collapsible>
       )}
       {message.content && (
-        <div className="rounded-2xl rounded-bl-md border border-border bg-card px-4 py-3">
-          <div className={cn(MARKDOWN_CLASSES, 'text-card-foreground')}>
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
-            {message.pending && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-primary align-middle" />}
-          </div>
+        <div className={MARKDOWN_CLASSES}>
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
+          {message.pending && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-primary align-middle" />}
         </div>
       )}
       {sources.length > 0 && !message.pending && (
