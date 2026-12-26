@@ -75,6 +75,11 @@ def count_points(client: QdrantClient, device_id: str) -> int:
     return client.count(COLLECTION, count_filter=_filter(device_id), exact=True).count
 
 
+def keep_alive(client: QdrantClient) -> None:
+    """A small real read, so an idle free cluster counts as used."""
+    client.scroll(COLLECTION, limit=1, with_payload=False, with_vectors=False)
+
+
 def llama_filters(device_id: str):
     from llama_index.core.vector_stores import MetadataFilter, MetadataFilters
 

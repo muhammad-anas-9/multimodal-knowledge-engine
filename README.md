@@ -37,7 +37,8 @@ Browser ──▶ POST /api/session        device id + signed token (stored in l
 
 Each device only ever sees its own chunks: every Qdrant read and delete is
 filtered by the verified `device_id`. Token usage, the document list and
-upload jobs are stored in SQLite (`APP_DB_PATH`). Knowledge bases of devices
+upload jobs are stored in Postgres (`DATABASE_URL`), or in a SQLite file
+(`APP_DB_PATH`) when that isn't set. Knowledge bases of devices
 inactive for `KB_TTL_DAYS` are deleted automatically.
 
 ## Quick start with Docker
@@ -88,7 +89,10 @@ The ones you must set in production:
 | `FRONTEND_ORIGINS` | CORS allowlist, e.g. `https://yourapp.vercel.app` |
 | `TRUSTED_PROXY_HOPS` | `1` behind Railway/Render/Heroku/Fly so rate limits see real IPs |
 | `QDRANT_URL`, `QDRANT_API_KEY` | Persistent vector storage (Qdrant Cloud free tier works) |
-| `APP_DB_PATH` | SQLite file on a persistent volume |
+| `DATABASE_URL` | Postgres for the document list, usage and jobs (Neon free tier works). Needed on hosts that wipe their disk, like Heroku. With a persistent volume, a SQLite file at `APP_DB_PATH` works instead |
+
+Documents survive a restart only when **both** Qdrant and the database are
+persistent, and `DEVICE_TOKEN_SECRET` is set.
 
 The frontend needs `NEXT_PUBLIC_API_URL` at build time.
 
@@ -109,7 +113,7 @@ CI runs the same checks on every push and pull request
 
 ```
 backend/    FastAPI app: main.py (routes), rag.py (prompting/retrieval), ingest.py (parsing),
-            vision.py (image descriptions), voice.py (speech to text), store.py (Qdrant), db.py (SQLite),
+            vision.py (image descriptions), voice.py (speech to text), store.py (Qdrant), db.py (Postgres/SQLite),
             security.py (sessions, limits, uploads)
 frontend/   Next.js app: app/page.tsx, components/nexus-dashboard.tsx, lib/api.ts
 legacy/     The original Streamlit prototype and scripts (not used)

@@ -510,7 +510,7 @@ export function ChatArea({
     if (loading || !text.trim()) return
 
     if (currentDeviceTokens >= tokenLimit) {
-      setError(`Demo limit reached: this device has used its ${tokenLimit.toLocaleString()} tokens.`)
+      setError(`Demo limit reached: this device has used its ${tokenLimit.toLocaleString()} tokens for today. It resets at midnight UTC.`)
       return
     }
     if (!deviceId) {
@@ -661,7 +661,7 @@ export function ChatArea({
           {isLimitReached && (
             <div className="mb-3 flex flex-col gap-3 rounded-lg border border-primary/30 bg-primary/10 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
-                <p className="text-sm font-medium text-foreground">You&apos;ve reached the demo limit for this device.</p>
+                <p className="text-sm font-medium text-foreground">You&apos;ve reached today&apos;s demo limit for this device. It resets at midnight UTC.</p>
                 <p className="text-xs text-muted-foreground">Want to see more, or hear how it was built?</p>
               </div>
               <Button asChild size="sm" className="shrink-0">
