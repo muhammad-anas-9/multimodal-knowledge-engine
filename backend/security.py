@@ -243,7 +243,7 @@ def validate_upload_name(filename: Optional[str]) -> tuple[str, str]:
     """Return (safe display name, lowercase extension) or raise 400/415."""
     if not filename:
         raise HTTPException(status_code=400, detail="The uploaded file has no name.")
-    safe_name = Path(filename).name[:200]
+    safe_name = Path(filename.replace("\x00", "")).name[:200]  # Postgres text can't hold NUL
     suffix = Path(safe_name).suffix.lower()
     if suffix not in settings.allowed_upload_extensions:
         allowed = ", ".join(settings.allowed_upload_extensions)
