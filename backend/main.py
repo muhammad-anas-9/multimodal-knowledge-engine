@@ -78,10 +78,8 @@ async def lifespan(_: FastAPI):
     global embed_model
     embed_model = await run_in_threadpool(LocalFastEmbedEmbedding, model_name=EMBED_MODEL_NAME)
     Settings.embed_model = embed_model
-    interrupted = app_db.fail_interrupted_jobs()
-    if interrupted:
-        logger.warning("Marked %s interrupted upload jobs as failed", interrupted)
     await run_in_threadpool(store.ensure_collection, qdrant_client, qdrant_mode)
+    await run_in_threadpool(recover_interrupted_uploads)
     cleanup = asyncio.create_task(_cleanup_loop())
     try:
         yield
@@ -200,7 +198,7 @@ def _llm_error_to_http(exc: Exception) -> HTTPException:
 
 
 # ---------------------------------------------------------------------------
-# Storage: Qdrant for vectors, SQLite for usage, documents and upload jobs
+# Storage: Qdrant for vectors, Postgres or SQLite for usage, documents and jobs
 # ---------------------------------------------------------------------------
 
 app_db = db.open_db(settings.device_token_limit)
@@ -247,9 +245,28 @@ def current_device(device_id: str = Depends(require_device)) -> str:
     return device_id
 
 
+def recover_interrupted_uploads() -> None:
+    """Settle uploads that a restart cut off, and remove what they half-saved."""
+    for job in app_db.interrupted_jobs():
+        device_id, doc_id = job["device_id"], job["doc_id"]
+        if doc_id and app_db.get_document(device_id, doc_id):
+            app_db.update_job(job["job_id"], "done")  # Only the last status update was lost.
+            continue
+        if doc_id:
+            _discard_document(device_id, doc_id)
+        app_db.update_job(job["job_id"], "failed", "The server restarted. Please upload the file again.")
+        logger.warning("Upload job %s was interrupted by a restart", job["job_id"])
+
+
 async def _cleanup_loop() -> None:
     """Delete knowledge bases of devices inactive for KB_TTL_DAYS."""
     while True:
+        try:
+            # Qdrant Cloud suspends free clusters after a week without use, so
+            # make sure a quiet demo still sends it a request every run.
+            await run_in_threadpool(store.keep_alive, qdrant_client)
+        except Exception:
+            logger.exception("Qdrant keep-alive failed")
         try:
             await run_in_threadpool(cleanup_stale_devices)
         except Exception:
@@ -263,6 +280,7 @@ def cleanup_stale_devices() -> int:
         store.delete_points(qdrant_client, device_id)
         app_db.delete_documents(device_id)
     app_db.prune_jobs(86400)
+    app_db.prune_usage()
     if stale:
         logger.info("Cleanup removed knowledge bases of %s inactive devices", len(stale))
     return len(stale)
@@ -367,7 +385,7 @@ async def list_models(request: Request):
 
 @app.post("/api/session")
 @limiter.limit(settings.rate_limit_session, key_func=ip_rate_key)
-async def create_session(request: Request):
+def create_session(request: Request):
     """Issue a new device id plus a signed token that proves ownership of it."""
     session = issue_device_session()
     app_db.touch(session["device_id"])
@@ -376,7 +394,7 @@ async def create_session(request: Request):
 
 
 @app.get("/api/usage")
-async def usage(request: Request, device_id: str = Depends(current_device)):
+def usage(request: Request, device_id: str = Depends(current_device)):
     return {"tokens_used": app_db.used(device_id), "token_limit": settings.device_token_limit}
 
 
@@ -385,7 +403,7 @@ async def usage(request: Request, device_id: str = Depends(current_device)):
 @limiter.limit(settings.rate_limit_chat_per_ip, key_func=ip_rate_key)
 async def chat(request: Request, body: ChatRequest, device_id: str = Depends(current_device)):
     model_id = validate_model(body.model_id)
-    app_db.ensure_available(device_id)
+    await run_in_threadpool(app_db.ensure_available, device_id)
 
     try:
         result = await run_in_threadpool(_answer, body, model_id, device_id)
@@ -396,7 +414,7 @@ async def chat(request: Request, body: ChatRequest, device_id: str = Depends(cur
         raise _llm_error_to_http(e) from e
 
     tokens_used = result["tokens_used_this_turn"]
-    tokens_total = app_db.add(device_id, tokens_used)
+    tokens_total = await run_in_threadpool(app_db.add, device_id, tokens_used)
     logger.info("Chat ok request_id=%s model=%s tokens=%s", _request_id(request), model_id, tokens_used)
     return {**result, "tokens_used_total": tokens_total, "token_limit": settings.device_token_limit}
 
@@ -415,7 +433,7 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
     (the full answer, like /api/chat) or ``error`` ({"detail", "status"}).
     """
     model_id = validate_model(body.model_id)
-    app_db.ensure_available(device_id)
+    await run_in_threadpool(app_db.ensure_available, device_id)
     request_id = _request_id(request)
     try:
         prepared = await run_in_threadpool(_prepare, body, model_id, device_id)
@@ -426,7 +444,8 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
     async def events():
         if isinstance(prepared, dict):
             yield _sse("sources", [])
-            totals = {"tokens_used_total": app_db.used(device_id), "token_limit": settings.device_token_limit}
+            used = await run_in_threadpool(app_db.used, device_id)
+            totals = {"tokens_used_total": used, "token_limit": settings.device_token_limit}
             yield _sse("done", {**prepared, **totals})
             return
 
@@ -454,7 +473,7 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
                 additional_kwargs=(last.additional_kwargs if last is not None else {}) or {},
             )
             answer = rag.finalize(final, messages, sources, "".join(reasoning))
-            total = app_db.add(device_id, answer.tokens_used)
+            total = await run_in_threadpool(app_db.add, device_id, answer.tokens_used)
             counted = True
             logger.info("Chat stream ok request_id=%s model=%s tokens=%s", request_id, model_id, answer.tokens_used)
             yield _sse("done", {**answer.as_dict(), "tokens_used_total": total, "token_limit": settings.device_token_limit})
@@ -465,7 +484,9 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
         finally:
             if not counted and parts:
                 # Client disconnected or the stream failed midway: still charge what was generated.
-                app_db.add(device_id, rag.estimate_tokens([m.content or "" for m in messages] + parts))
+                # Not awaited, because a disconnect cancels this task.
+                tokens = rag.estimate_tokens([m.content or "" for m in messages] + parts)
+                asyncio.get_running_loop().run_in_executor(None, app_db.add, device_id, tokens)
 
     return StreamingResponse(
         events(),
@@ -484,7 +505,7 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
 async def transcribe(request: Request, file: UploadFile = File(...), device_id: str = Depends(current_device)):
     if not voice.enabled():
         raise HTTPException(status_code=404, detail="Voice questions are turned off.")
-    app_db.ensure_available(device_id)
+    await run_in_threadpool(app_db.ensure_available, device_id)
     try:
         audio = await file.read(voice.MAX_AUDIO_BYTES + 1)
     finally:
@@ -534,7 +555,7 @@ async def _describe_figures(device_id: str, doc_id: str, figures: list[ingest.Fi
     """Describe figures with the vision model. Returns (Documents to index, tokens used)."""
     documents, tokens = [], 0
     for figure in figures:
-        if app_db.used(device_id) + tokens >= settings.device_token_limit:
+        if await run_in_threadpool(app_db.used, device_id) + tokens >= settings.device_token_limit:
             logger.info("Token budget reached; skipping remaining figures")
             break
         try:
@@ -547,7 +568,7 @@ async def _describe_figures(device_id: str, doc_id: str, figures: list[ingest.Fi
         if not description.text:
             continue
         figure_id = uuid.uuid4().hex
-        app_db.add_figure(device_id, figure_id, doc_id, figure.page, thumbnail)
+        await run_in_threadpool(app_db.add_figure, device_id, figure_id, doc_id, figure.page, thumbnail)
         documents.append(
             LlamaDocument(
                 text=f"Image on page {figure.page}: {description.text}",
@@ -557,27 +578,42 @@ async def _describe_figures(device_id: str, doc_id: str, figures: list[ingest.Fi
     return documents, tokens
 
 
+def _discard_document(device_id: str, doc_id: str) -> None:
+    store.delete_points(qdrant_client, device_id, doc_id)
+    app_db.delete_document(device_id, doc_id)
+
+
 async def _process_upload(job_id: str, device_id: str, file_name: str, sha256: str, path: str, suffix: str) -> None:
     doc_id = uuid.uuid4().hex
     try:
-        app_db.update_job(job_id, "processing")
+        # Saved up front so a restart can find and remove a half-indexed document.
+        await run_in_threadpool(app_db.update_job, job_id, "processing", None, doc_id)
         try:
             parsed = await ingest.parse_document(path, suffix)
         except Exception:
             logger.exception("Parsing failed job=%s", job_id)
-            app_db.update_job(job_id, "failed", "We couldn't read that document. Please check the file and try again.")
+            await run_in_threadpool(
+                app_db.update_job, job_id, "failed", "We couldn't read that document. Please check the file and try again."
+            )
             return
 
         figure_docs, vision_tokens = await _describe_figures(device_id, doc_id, parsed.figures)
         if vision_tokens:
-            app_db.add(device_id, vision_tokens)
+            await run_in_threadpool(app_db.add, device_id, vision_tokens)
         documents = [d for d in parsed.pages if d.text.strip()] + figure_docs
         if not documents:
-            app_db.update_job(job_id, "failed", "We couldn't find any readable content in that document.")
+            await run_in_threadpool(
+                app_db.update_job, job_id, "failed", "We couldn't find any readable content in that document."
+            )
             return
         chunks = await run_in_threadpool(_index_documents, device_id, doc_id, file_name, documents)
-        app_db.add_document(device_id, doc_id, file_name, sha256, chunks)
-        app_db.update_job(job_id, "done", doc_id=doc_id)
+        saved_id = doc_id
+        if not await run_in_threadpool(app_db.add_document, device_id, doc_id, file_name, sha256, chunks):
+            # The same file finished in a parallel upload: keep that copy.
+            await run_in_threadpool(_discard_document, device_id, doc_id)
+            existing = await run_in_threadpool(app_db.find_by_hash, device_id, sha256)
+            saved_id = existing.doc_id if existing else doc_id
+        await run_in_threadpool(app_db.update_job, job_id, "done", None, saved_id)
         logger.info(
             "Indexed upload job=%s chunks=%s figures=%s vision_tokens=%s", job_id, chunks, len(figure_docs), vision_tokens
         )
@@ -585,12 +621,25 @@ async def _process_upload(job_id: str, device_id: str, file_name: str, sha256: s
         logger.exception("Indexing failed job=%s", job_id)
         # Don't leave half-indexed chunks behind.
         with contextlib.suppress(Exception):
-            await run_in_threadpool(store.delete_points, qdrant_client, device_id, doc_id)
-            app_db.delete_document(device_id, doc_id)
-        app_db.update_job(job_id, "failed", "Something went wrong while indexing. Please try again.")
+            await run_in_threadpool(_discard_document, device_id, doc_id)
+        with contextlib.suppress(Exception):
+            await run_in_threadpool(app_db.update_job, job_id, "failed", "Something went wrong while indexing. Please try again.")
     finally:
         with contextlib.suppress(OSError):
             os.remove(path)
+
+
+def _check_upload_allowed(device_id: str) -> None:
+    if app_db.active_jobs(device_id) >= MAX_ACTIVE_UPLOADS_PER_DEVICE:
+        raise HTTPException(status_code=429, detail="Please wait for your current uploads to finish.")
+    if app_db.document_count(device_id) >= MAX_DOCUMENTS_PER_DEVICE:
+        raise HTTPException(
+            status_code=409,
+            detail=f"You can keep up to {MAX_DOCUMENTS_PER_DEVICE} documents. Remove one to add another.",
+        )
+    if not app_db.has_documents(device_id) and app_db.knowledge_base_count() >= settings.max_knowledge_bases:
+        logger.warning("Knowledge base cap reached; rejecting new device upload")
+        raise HTTPException(status_code=503, detail="The demo is at capacity right now. Please try again later.")
 
 
 @app.post("/api/upload", status_code=202)
@@ -604,16 +653,7 @@ async def upload(
     reject_oversized_request(request)
     safe_name, suffix = validate_upload_name(file.filename)
 
-    if app_db.active_jobs(device_id) >= MAX_ACTIVE_UPLOADS_PER_DEVICE:
-        raise HTTPException(status_code=429, detail="Please wait for your current uploads to finish.")
-    if app_db.document_count(device_id) >= MAX_DOCUMENTS_PER_DEVICE:
-        raise HTTPException(
-            status_code=409,
-            detail=f"You can keep up to {MAX_DOCUMENTS_PER_DEVICE} documents. Remove one to add another.",
-        )
-    if not app_db.has_documents(device_id) and app_db.knowledge_base_count() >= settings.max_knowledge_bases:
-        logger.warning("Knowledge base cap reached; rejecting new device upload")
-        raise HTTPException(status_code=503, detail="The demo is at capacity right now. Please try again later.")
+    await run_in_threadpool(_check_upload_allowed, device_id)
 
     temp_file_path = None
     try:
@@ -629,7 +669,7 @@ async def upload(
     finally:
         await file.close()
 
-    existing = app_db.find_by_hash(device_id, sha256)
+    existing = await run_in_threadpool(app_db.find_by_hash, device_id, sha256)
     if existing:
         os.remove(temp_file_path)
         return JSONResponse(
@@ -637,7 +677,7 @@ async def upload(
             content={"status": "duplicate", "filename": existing.file_name, "document": existing.as_dict()},
         )
 
-    job_id = app_db.create_job(device_id, safe_name)
+    job_id = await run_in_threadpool(app_db.create_job, device_id, safe_name)
     task = asyncio.create_task(_process_upload(job_id, device_id, safe_name, sha256, temp_file_path, suffix))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
@@ -647,7 +687,7 @@ async def upload(
 
 @app.get("/api/upload/{job_id}")
 @limiter.exempt
-async def upload_status(job_id: str, device_id: str = Depends(current_device)):
+def upload_status(job_id: str, device_id: str = Depends(current_device)):
     job = app_db.get_job(device_id, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Upload not found.")
@@ -667,7 +707,7 @@ async def upload_status(job_id: str, device_id: str = Depends(current_device)):
 
 
 @app.get("/api/documents")
-async def list_documents(request: Request, device_id: str = Depends(current_device)):
+def list_documents(request: Request, device_id: str = Depends(current_device)):
     return {
         "documents": [d.as_dict() for d in app_db.list_documents(device_id)],
         "max_documents": MAX_DOCUMENTS_PER_DEVICE,
@@ -676,17 +716,16 @@ async def list_documents(request: Request, device_id: str = Depends(current_devi
 
 @app.delete("/api/documents/{doc_id}")
 @limiter.limit(settings.rate_limit_clear, key_func=device_rate_key)
-async def delete_document(request: Request, doc_id: str, device_id: str = Depends(current_device)):
+def delete_document(request: Request, doc_id: str, device_id: str = Depends(current_device)):
     if not app_db.get_document(device_id, doc_id):
         raise HTTPException(status_code=404, detail="Document not found.")
-    await run_in_threadpool(store.delete_points, qdrant_client, device_id, doc_id)
-    app_db.delete_document(device_id, doc_id)
+    _discard_document(device_id, doc_id)
     return {"status": "deleted", "doc_id": doc_id}
 
 
 @app.post("/api/clear")
 @limiter.limit(settings.rate_limit_clear, key_func=device_rate_key)
-async def clear(request: Request, device_id: str = Depends(current_device)):
-    await run_in_threadpool(store.delete_points, qdrant_client, device_id)
+def clear(request: Request, device_id: str = Depends(current_device)):
+    store.delete_points(qdrant_client, device_id)
     app_db.delete_documents(device_id)
     return {"status": "cleared"}
