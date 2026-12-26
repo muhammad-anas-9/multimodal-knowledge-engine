@@ -1,5 +1,5 @@
 """App state that must survive restarts: token usage per device, indexed
-documents, figure thumbnails, upload jobs and last activity.
+documents, original PDFs, figure thumbnails, upload jobs and last activity.
 
 - DATABASE_URL set: Postgres (Neon's free plan works). Use this on hosts whose
   disk is wiped on restart, such as Heroku.
@@ -10,6 +10,7 @@ Queries are written once, in SQL that both databases accept.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import sqlite3
@@ -18,7 +19,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from typing import Any, Iterable, Iterator, Optional, Protocol
 
 from fastapi import HTTPException
 
@@ -66,6 +67,27 @@ CREATE TABLE IF NOT EXISTS figures (
     PRIMARY KEY (device_id, figure_id)
 );
 CREATE INDEX IF NOT EXISTS figures_doc ON figures (device_id, doc_id);
+CREATE TABLE IF NOT EXISTS pdfs (
+    device_id  TEXT NOT NULL,
+    doc_id     TEXT NOT NULL,
+    size       INTEGER NOT NULL,       -- bytes
+    created_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (device_id, doc_id)
+);
+CREATE TABLE IF NOT EXISTS pdf_parts (  -- split up, so a file is never held in memory whole
+    device_id  TEXT NOT NULL,
+    doc_id     TEXT NOT NULL,
+    part       INTEGER NOT NULL,
+    data       BYTEA NOT NULL,
+    PRIMARY KEY (device_id, doc_id, part)
+);
+CREATE TABLE IF NOT EXISTS pdf_regions (
+    device_id  TEXT NOT NULL,
+    doc_id     TEXT NOT NULL,
+    page       INTEGER NOT NULL,
+    regions    TEXT NOT NULL,          -- JSON, see ingest.page_regions
+    PRIMARY KEY (device_id, doc_id, page)
+);
 """
 
 
@@ -261,10 +283,74 @@ class AppDB:
     def delete_document(self, device_id: str, doc_id: str) -> None:
         self._exec("DELETE FROM documents WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
         self._exec("DELETE FROM figures WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
+        self.delete_pdf(device_id, doc_id)
+        self._exec("DELETE FROM pdf_regions WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
 
     def delete_documents(self, device_id: str) -> None:
         self._exec("DELETE FROM documents WHERE device_id = ?", (device_id,))
-        self._exec("DELETE FROM figures WHERE device_id = ?", (device_id,))
+        for table in ("figures", "pdfs", "pdf_parts", "pdf_regions"):
+            self._exec(f"DELETE FROM {table} WHERE device_id = ?", (device_id,))
+
+    # -- original PDFs -----------------------------------------------------
+
+    def save_pdf(self, device_id: str, doc_id: str, size: int, parts: Iterable[bytes]) -> None:
+        self.delete_pdf(device_id, doc_id)
+        for number, data in enumerate(parts):
+            self._exec(
+                "INSERT INTO pdf_parts (device_id, doc_id, part, data) VALUES (?, ?, ?, ?)",
+                (device_id, doc_id, number, data),
+            )
+        # Written last: a PDF without this row is incomplete and never served.
+        self._exec(
+            "INSERT INTO pdfs (device_id, doc_id, size, created_at) VALUES (?, ?, ?, ?)",
+            (device_id, doc_id, size, time.time()),
+        )
+
+    def pdf_size(self, device_id: str, doc_id: str) -> Optional[int]:
+        rows = self._all("SELECT size FROM pdfs WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
+        return int(rows[0]["size"]) if rows else None
+
+    def pdf_parts(self, device_id: str, doc_id: str) -> Iterator[bytes]:
+        for number in itertools.count():
+            rows = self._all(
+                "SELECT data FROM pdf_parts WHERE device_id = ? AND doc_id = ? AND part = ?", (device_id, doc_id, number)
+            )
+            if not rows:
+                return
+            yield bytes(rows[0]["data"])
+
+    def delete_pdf(self, device_id: str, doc_id: str) -> None:
+        self._exec("DELETE FROM pdfs WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
+        self._exec("DELETE FROM pdf_parts WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
+
+    def pdf_bytes_total(self) -> int:
+        return int(self._all("SELECT COALESCE(SUM(size), 0) AS n FROM pdfs")[0]["n"])
+
+    def oldest_pdf(self) -> Optional[tuple[str, str]]:
+        rows = self._all("SELECT device_id, doc_id FROM pdfs ORDER BY created_at LIMIT 1")
+        return (rows[0]["device_id"], rows[0]["doc_id"]) if rows else None
+
+    def prune_orphan_pdfs(self) -> None:
+        """Remove files whose document is gone, e.g. cleared while it was still being indexed."""
+        for table in ("pdfs", "pdf_parts", "pdf_regions"):
+            self._exec(
+                f"DELETE FROM {table} WHERE NOT EXISTS (SELECT 1 FROM documents d "
+                f"WHERE d.device_id = {table}.device_id AND d.doc_id = {table}.doc_id) "
+                f"AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.doc_id = {table}.doc_id "
+                "AND j.status IN ('queued', 'processing'))"
+            )
+
+    def save_regions(self, device_id: str, doc_id: str, page: int, regions: str) -> None:
+        self._exec(
+            "INSERT INTO pdf_regions (device_id, doc_id, page, regions) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            (device_id, doc_id, page, regions),
+        )
+
+    def get_regions(self, device_id: str, doc_id: str, page: int) -> Optional[str]:
+        rows = self._all(
+            "SELECT regions FROM pdf_regions WHERE device_id = ? AND doc_id = ? AND page = ?", (device_id, doc_id, page)
+        )
+        return rows[0]["regions"] if rows else None
 
     # -- figures -----------------------------------------------------------
 

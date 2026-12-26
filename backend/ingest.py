@@ -7,6 +7,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from llama_index.core.schema import Document
 from llama_parse import LlamaParse
@@ -28,12 +29,15 @@ class Figure:
     page: int
     data: bytes
     name: str
+    box: list[float] | None = None  # see _box
 
 
 @dataclass
 class ParsedDocument:
     pages: list[Document] = field(default_factory=list)
     figures: list[Figure] = field(default_factory=list)
+    # Where each block of text sits on its page, for pages without selectable text (scans).
+    regions: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
 
     @property
     def has_text(self) -> bool:
@@ -45,6 +49,37 @@ def make_parser() -> LlamaParse:
     if PARSE_MODE:
         kwargs["parse_mode"] = PARSE_MODE
     return LlamaParse(**kwargs)
+
+
+def _box(page: Any, x: Any, y: Any, w: Any, h: Any) -> list[float] | None:
+    """[left, top, width, height] as fractions of the page, or None if it doesn't fit the page."""
+    try:
+        width, height = float(page.width), float(page.height)
+        box = [float(x) / width, float(y) / height, float(w) / width, float(h) / height]
+    except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    left, top, w, h = box
+    if min(left, top) < -0.02 or w <= 0 or h <= 0 or left + w > 1.02 or top + h > 1.02:
+        return None
+    return [round(v, 4) for v in box]
+
+
+def _image_box(page: Any, image: Any) -> list[float] | None:
+    return _box(page, *(getattr(image, name, None) for name in ("x", "y", "width", "height")))
+
+
+def page_regions(page: Any) -> list[dict[str, Any]]:
+    """Text blocks of a parsed page with their position: [{"text", "box"}]."""
+    regions = []
+    for item in getattr(page, "items", None) or []:
+        # Lines are more precise than whole paragraphs, but not always present.
+        for part in getattr(item, "lines", None) or [item]:
+            bbox = getattr(part, "bBox", None)
+            text = getattr(part, "md", None) or getattr(part, "value", None) or getattr(part, "text", None)
+            box = _box(page, bbox.x, bbox.y, bbox.w, bbox.h) if bbox else None
+            if box and text and text.strip():
+                regions.append({"text": text.strip(), "box": box})
+    return regions
 
 
 async def parse_document(path: str, suffix: str) -> ParsedDocument:
@@ -60,6 +95,10 @@ async def parse_document(path: str, suffix: str) -> ParsedDocument:
         for page in part.pages:
             text = page.md if page.md is not None else (page.text or "")
             parsed.pages.append(Document(text=text, metadata={"page": page.page}))
+            if suffix == ".pdf":
+                regions = page_regions(page)
+                if regions:
+                    parsed.regions[page.page] = regions
 
     if not vision.enabled():
         return parsed
@@ -88,5 +127,5 @@ async def parse_document(path: str, suffix: str) -> ParsedDocument:
                     logger.warning("Could not download figure %s", image.name, exc_info=True)
                     continue
                 if vision.is_large_enough(data):
-                    parsed.figures.append(Figure(page=page.page, data=data, name=image.name))
+                    parsed.figures.append(Figure(page=page.page, data=data, name=image.name, box=_image_box(page, image)))
     return parsed

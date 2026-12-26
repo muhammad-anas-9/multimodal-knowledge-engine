@@ -14,3 +14,6 @@ next.user-config.*
 node_modules
 .next/
 .DS_Store
+
+# Copied from pdfjs-dist by scripts/copy-pdfjs.mjs
+/public/pdfjs/
