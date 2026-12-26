@@ -47,6 +47,8 @@ RAG_SIMILARITY_CUTOFF = _float_env("RAG_SIMILARITY_CUTOFF", 0.35)
 HISTORY_MAX_TURNS = _int_env("HISTORY_MAX_TURNS", 6)
 HISTORY_MAX_CHARS = _int_env("HISTORY_MAX_CHARS", 6_000)
 SOURCE_PREVIEW_CHARS = 400
+# Text the PDF viewer looks for when a citation is opened. Chunks are about 3,200 characters.
+SOURCE_PASSAGE_CHARS = 6_000
 LLM_TIMEOUT_SECONDS = _float_env("LLM_TIMEOUT_SECONDS", 60.0)
 
 EMPTY_KB_MESSAGE = (
@@ -198,6 +200,7 @@ class Source:
     file_name: Optional[str] = None
     page: Optional[int] = None
     doc_id: Optional[str] = None
+    passage: Optional[str] = None  # the whole excerpt, when text is a shortened preview
     # Set when the excerpt describes an image or chart.
     figure_id: Optional[str] = None
     image: Optional[str] = None  # thumbnail data URL, filled in by the API
@@ -210,6 +213,8 @@ class Source:
             "file_name": self.file_name,
             "page": self.page,
             "doc_id": self.doc_id,
+            "passage": self.passage,
+            "figure_id": self.figure_id,
             "kind": "figure" if self.figure_id else "text",
             "image": self.image,
         }
@@ -250,6 +255,7 @@ def build_context(nodes: Iterable[Any], cutoff: float = RAG_SIMILARITY_CUTOFF) -
         source = Source(
             id=idx,
             text=text[:SOURCE_PREVIEW_CHARS] + ("…" if len(text) > SOURCE_PREVIEW_CHARS else ""),
+            passage=text[:SOURCE_PASSAGE_CHARS] if len(text) > SOURCE_PREVIEW_CHARS else None,
             score=score,
             file_name=metadata.get("file_name"),
             page=_page_of(metadata),
