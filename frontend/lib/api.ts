@@ -1,3 +1,5 @@
+import type { Region } from "./passage";
+
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 const DEVICE_ID_KEY = "device_id";
@@ -15,6 +17,9 @@ export interface Source {
   file_name: string | null;
   page: number | null;
   doc_id?: string | null;
+  /** The whole excerpt, when text is a shortened preview. */
+  passage?: string | null;
+  figure_id?: string | null;
   kind?: "text" | "figure";
   /** Thumbnail data URL when the source is an image or chart. */
   image?: string | null;
@@ -297,6 +302,17 @@ export async function uploadDocument(
 export async function listDocuments(): Promise<IndexedDocument[]> {
   const response = await deviceFetch("/api/documents", { method: "GET" });
   return (await response.json()).documents;
+}
+
+/** The original PDF. Fails with status 404 if the server doesn't have it. */
+export async function getDocumentFile(docId: string): Promise<ArrayBuffer> {
+  const response = await deviceFetch(`/api/documents/${encodeURIComponent(docId)}/file`, { method: "GET" });
+  return response.arrayBuffer();
+}
+
+export async function getPageRegions(docId: string, page: number): Promise<Region[]> {
+  const response = await deviceFetch(`/api/documents/${encodeURIComponent(docId)}/pages/${page}/regions`, { method: "GET" });
+  return (await response.json()).regions;
 }
 
 export async function deleteDocument(docId: string): Promise<void> {

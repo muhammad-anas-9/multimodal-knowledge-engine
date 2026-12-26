@@ -10,6 +10,7 @@ import {
   type IndexedDocument,
   type UploadJob,
 } from '@/lib/api'
+import { closePdf } from '@/lib/pdf'
 
 // A small fictional report with text, a table and a chart, so visitors can try
 // the app without a document of their own. Lives in public/sample/.
@@ -80,6 +81,7 @@ export function useKnowledgeBase(deviceId: string, onCleared: () => void) {
     setDeletingId(doc.doc_id)
     try {
       await deleteDocument(doc.doc_id)
+      closePdf(doc.doc_id)
       setDocuments((prev) => prev.filter((d) => d.doc_id !== doc.doc_id))
       toast.success(`Removed ${doc.file_name}.`)
     } catch (error) {
@@ -95,6 +97,7 @@ export function useKnowledgeBase(deviceId: string, onCleared: () => void) {
     try {
       if (!deviceId) throw new Error('Your session is still starting. Please try again in a moment.')
       await clearKnowledgeBase()
+      closePdf()
       localStorage.removeItem('chat_history')
       setDocuments([])
       onCleared()

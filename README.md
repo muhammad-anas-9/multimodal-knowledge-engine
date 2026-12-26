@@ -15,6 +15,10 @@ app. The default limits stay inside Groq's Free plan; when they run out, voice
 pauses with a message and typing keeps working. Browsers only allow the
 microphone on HTTPS or `localhost`.
 
+**Citations:** click a citation to open the PDF page it came from, with the
+passage highlighted. Scanned pages have no text to search, so they use the
+positions LlamaParse reports. Other file types show the excerpt as text.
+
 - **Backend:** FastAPI (`backend/`)
 - **Frontend:** Next.js + React + Tailwind (`frontend/`)
 - **Vector DB:** Qdrant (server, Qdrant Cloud, or embedded)
@@ -32,13 +36,17 @@ Browser ──▶ POST /api/session        device id + signed token (stored in l
                                      → one Groq call with numbered excerpts + recent history
                                      → answer streamed as SSE, then sources and token usage
         ──▶ POST /api/transcribe     voice question → text (nothing stored, not sent to chat yet)
+        ──▶ GET  /api/documents/{id}/file                    original PDF, for its owner only
+        ──▶ GET  /api/documents/{id}/pages/{n}/regions       text and figure positions on a page
         ──▶ GET  /api/documents, DELETE /api/documents/{id}, POST /api/clear
 ```
 
 Each device only ever sees its own chunks: every Qdrant read and delete is
 filtered by the verified `device_id`. Token usage, the document list and
 upload jobs are stored in Postgres (`DATABASE_URL`), or in a SQLite file
-(`APP_DB_PATH`) when that isn't set. Knowledge bases of devices
+(`APP_DB_PATH`) when that isn't set. Original PDFs are kept there too, up to
+`PDF_STORAGE_MB` in total (oldest removed first), and deleted with their
+document. Knowledge bases of devices
 inactive for `KB_TTL_DAYS` are deleted automatically.
 
 ## Quick start with Docker
@@ -103,7 +111,7 @@ counters and the cleanup loop live in the process.
 
 ```bash
 cd backend && ruff check . && pytest -q        # Groq, LlamaParse and embeddings are stubbed
-cd frontend && npm run typecheck && npm run build
+cd frontend && npm run typecheck && npm test && npm run build
 ```
 
 CI runs the same checks on every push and pull request
@@ -114,8 +122,10 @@ CI runs the same checks on every push and pull request
 ```
 backend/    FastAPI app: main.py (routes), rag.py (prompting/retrieval), ingest.py (parsing),
             vision.py (image descriptions), voice.py (speech to text), store.py (Qdrant), db.py (Postgres/SQLite),
+            pdfs.py (original PDFs),
             security.py (sessions, limits, uploads)
-frontend/   Next.js app: app/page.tsx, components/nexus-dashboard.tsx, lib/api.ts
+frontend/   Next.js app: app/page.tsx, components/nexus-dashboard.tsx, components/pdf-viewer.tsx, lib/api.ts,
+            lib/passage.ts (finding a passage on a page)
 legacy/     The original Streamlit prototype and scripts (not used)
 ```
 
