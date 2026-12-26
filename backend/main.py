@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastembed import TextEmbedding
 from llama_index.core import Settings, StorageContext, VectorStoreIndex
 from llama_index.core.embeddings import BaseEmbedding
@@ -37,6 +37,7 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 # Security settings read the environment, so import them after load_dotenv.
 import db  # noqa: E402
 import ingest  # noqa: E402
+import pdfs  # noqa: E402
 import rag  # noqa: E402
 import store  # noqa: E402
 import vision  # noqa: E402
@@ -279,6 +280,8 @@ def cleanup_stale_devices() -> int:
     for device_id in stale:
         store.delete_points(qdrant_client, device_id)
         app_db.delete_documents(device_id)
+        pdfs.forget(device_id)
+    app_db.prune_orphan_pdfs()
     app_db.prune_jobs(86400)
     app_db.prune_usage()
     if stale:
@@ -551,10 +554,14 @@ def _index_documents(device_id: str, doc_id: str, file_name: str, documents) -> 
     return len(nodes)
 
 
-async def _describe_figures(device_id: str, doc_id: str, figures: list[ingest.Figure]) -> tuple[list, int]:
-    """Describe figures with the vision model. Returns (Documents to index, tokens used)."""
+async def _describe_figures(device_id: str, doc_id: str, parsed: ingest.ParsedDocument) -> tuple[list, int]:
+    """Describe figures with the vision model. Returns (Documents to index, tokens used).
+
+    Adds each figure's position to ``parsed.regions``.
+    """
     documents, tokens = [], 0
-    for figure in figures:
+    regions = parsed.regions
+    for figure in parsed.figures:
         if await run_in_threadpool(app_db.used, device_id) + tokens >= settings.device_token_limit:
             logger.info("Token budget reached; skipping remaining figures")
             break
@@ -569,6 +576,8 @@ async def _describe_figures(device_id: str, doc_id: str, figures: list[ingest.Fi
             continue
         figure_id = uuid.uuid4().hex
         await run_in_threadpool(app_db.add_figure, device_id, figure_id, doc_id, figure.page, thumbnail)
+        if figure.box:
+            regions.setdefault(figure.page, []).append({"figure_id": figure_id, "box": figure.box})
         documents.append(
             LlamaDocument(
                 text=f"Image on page {figure.page}: {description.text}",
@@ -581,6 +590,22 @@ async def _describe_figures(device_id: str, doc_id: str, figures: list[ingest.Fi
 def _discard_document(device_id: str, doc_id: str) -> None:
     store.delete_points(qdrant_client, device_id, doc_id)
     app_db.delete_document(device_id, doc_id)
+    pdfs.forget(device_id, doc_id)
+
+
+def _keep_pdf(device_id: str, doc_id: str, path: str) -> None:
+    """Keep the original so citations can open it. Without it, they show the excerpt as text."""
+    try:
+        pdfs.save(app_db, device_id, doc_id, path)
+    except Exception:
+        logger.exception("Could not keep the PDF of document %s", doc_id)
+        with contextlib.suppress(Exception):
+            app_db.delete_pdf(device_id, doc_id)
+
+
+def _save_regions(device_id: str, doc_id: str, regions: dict[int, list[dict]]) -> None:
+    for page, items in regions.items():
+        app_db.save_regions(device_id, doc_id, page, json.dumps(items, ensure_ascii=False))
 
 
 async def _process_upload(job_id: str, device_id: str, file_name: str, sha256: str, path: str, suffix: str) -> None:
@@ -597,7 +622,7 @@ async def _process_upload(job_id: str, device_id: str, file_name: str, sha256: s
             )
             return
 
-        figure_docs, vision_tokens = await _describe_figures(device_id, doc_id, parsed.figures)
+        figure_docs, vision_tokens = await _describe_figures(device_id, doc_id, parsed)
         if vision_tokens:
             await run_in_threadpool(app_db.add, device_id, vision_tokens)
         documents = [d for d in parsed.pages if d.text.strip()] + figure_docs
@@ -606,6 +631,9 @@ async def _process_upload(job_id: str, device_id: str, file_name: str, sha256: s
                 app_db.update_job, job_id, "failed", "We couldn't find any readable content in that document."
             )
             return
+        if suffix == ".pdf":
+            await run_in_threadpool(_keep_pdf, device_id, doc_id, path)
+            await run_in_threadpool(_save_regions, device_id, doc_id, parsed.regions)
         chunks = await run_in_threadpool(_index_documents, device_id, doc_id, file_name, documents)
         saved_id = doc_id
         if not await run_in_threadpool(app_db.add_document, device_id, doc_id, file_name, sha256, chunks):
@@ -671,6 +699,9 @@ async def upload(
 
     existing = await run_in_threadpool(app_db.find_by_hash, device_id, sha256)
     if existing:
+        # Documents added before PDFs were kept get theirs when the file is uploaded again.
+        if suffix == ".pdf" and await run_in_threadpool(app_db.pdf_size, device_id, existing.doc_id) is None:
+            await run_in_threadpool(_keep_pdf, device_id, existing.doc_id, temp_file_path)
         os.remove(temp_file_path)
         return JSONResponse(
             status_code=200,
@@ -714,6 +745,25 @@ def list_documents(request: Request, device_id: str = Depends(current_device)):
     }
 
 
+@app.get("/api/documents/{doc_id}/file")
+@limiter.limit(pdfs.RATE_LIMIT, key_func=device_rate_key)
+def document_file(request: Request, doc_id: str, device_id: str = Depends(current_device)):
+    """The original PDF, for its owner only."""
+    path = pdfs.fetch(app_db, device_id, doc_id) if app_db.get_document(device_id, doc_id) else None
+    if not path:
+        raise HTTPException(status_code=404, detail="The original file isn't available for this document.")
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    return FileResponse(path, media_type="application/pdf", headers=headers)
+
+
+@app.get("/api/documents/{doc_id}/pages/{page}/regions")
+def page_regions(request: Request, doc_id: str, page: int, device_id: str = Depends(current_device)):
+    """Where text and figures sit on a page, for highlighting pages without selectable text."""
+    if not app_db.get_document(device_id, doc_id):
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return {"regions": json.loads(app_db.get_regions(device_id, doc_id, page) or "[]")}
+
+
 @app.delete("/api/documents/{doc_id}")
 @limiter.limit(settings.rate_limit_clear, key_func=device_rate_key)
 def delete_document(request: Request, doc_id: str, device_id: str = Depends(current_device)):
@@ -728,4 +778,5 @@ def delete_document(request: Request, doc_id: str, device_id: str = Depends(curr
 def clear(request: Request, device_id: str = Depends(current_device)):
     store.delete_points(qdrant_client, device_id)
     app_db.delete_documents(device_id)
+    pdfs.forget(device_id)
     return {"status": "cleared"}

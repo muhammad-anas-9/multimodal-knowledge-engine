@@ -1,6 +1,7 @@
 'use client'
 
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -26,8 +27,8 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import { CitedMarkdown, type OpenCitation } from '@/components/cited-markdown'
+import { isPdf, PdfViewer, type CitationTarget } from '@/components/pdf-viewer'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { Switch } from '@/components/ui/switch'
@@ -438,6 +439,9 @@ export function ChatArea({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [apiReady, setApiReady] = useState<boolean | null>(null)
+  const [citation, setCitation] = useState<CitationTarget | null>(null)
+  const openCitation = useCallback<OpenCitation>((source, claim) => setCitation({ source, claim }), [])
+  const closeCitation = useCallback(() => setCitation(null), [])
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const hasInitializedResetRef = useRef(false)
@@ -485,6 +489,7 @@ export function ChatArea({
       return
     }
     setMessages([])
+    setCitation(null)
   }, [resetSignal])
 
   const cancelVoice = voice.cancel
@@ -578,7 +583,7 @@ export function ChatArea({
   const waitingForFirstToken = loading && lastMessage?.pending && !lastMessage.content
 
   return (
-    <main className="flex h-dvh flex-col md:ml-72">
+    <main className={cn('flex h-dvh flex-col md:ml-72', citation && 'xl:mr-[min(44rem,45vw)]')}>
       {/* Header */}
       <header className="flex items-center justify-between gap-3 border-b border-border px-4 py-3 md:px-6 md:py-4">
         <div className="flex min-w-0 items-center gap-2">
@@ -636,7 +641,7 @@ export function ChatArea({
                 </div>
               ) : msg.pending && !msg.content && !msg.thoughtProcess ? null : (
                 <div key={msg.id} className="flex justify-start">
-                  <AssistantMessage message={msg} />
+                  <AssistantMessage message={msg} onOpenCitation={openCitation} />
                 </div>
               )
             )}
@@ -748,11 +753,13 @@ export function ChatArea({
           </div>
         </div>
       </div>
+
+      {citation && <PdfViewer target={citation} onClose={closeCitation} />}
     </main>
   )
 }
 
-function AssistantMessage({ message }: { message: Message }) {
+function AssistantMessage({ message, onOpenCitation }: { message: Message; onOpenCitation: OpenCitation }) {
   // Each message keeps its own open/closed state.
   const [thoughtsOpen, setThoughtsOpen] = useState(false)
   const [sourcesOpen, setSourcesOpen] = useState(false)
@@ -781,7 +788,9 @@ function AssistantMessage({ message }: { message: Message }) {
       {message.content && (
         <div className="rounded-2xl rounded-bl-md border border-border bg-card px-4 py-3">
           <div className={cn(MARKDOWN_CLASSES, 'text-card-foreground')}>
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
+            <CitedMarkdown sources={sources} onOpen={onOpenCitation}>
+              {message.content}
+            </CitedMarkdown>
             {message.pending && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-primary align-middle" />}
           </div>
         </div>
@@ -804,7 +813,13 @@ function AssistantMessage({ message }: { message: Message }) {
                     {source.file_name ?? 'Document'}
                     {source.page != null && `, page ${source.page}`}
                   </span>
-                  {source.score != null && <span className="font-mono">{source.score.toFixed(2)}</span>}
+                  <button
+                    type="button"
+                    onClick={() => onOpenCitation(source, '')}
+                    className="shrink-0 rounded px-1.5 py-0.5 font-medium text-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {isPdf(source) ? 'Open page' : 'Open excerpt'}
+                  </button>
                 </div>
                 {source.image && (
                   // eslint-disable-next-line @next/next/no-img-element -- data URL thumbnail
