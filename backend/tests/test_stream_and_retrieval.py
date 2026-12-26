@@ -40,7 +40,7 @@ def test_stream_sends_deltas_then_done(client, session, monkeypatch):
     r = client.post(
         "/api/chat/stream",
         headers=session,
-        json={"message": "hi", "model_id": "openai/gpt-oss-20b", "use_rag": False},
+        json={"message": "Say something", "model_id": "openai/gpt-oss-20b", "use_rag": False},
     )
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/event-stream")
@@ -60,7 +60,7 @@ def test_stream_error_is_friendly_and_still_charged(client, session, monkeypatch
     r = client.post(
         "/api/chat/stream",
         headers=session,
-        json={"message": "hi", "model_id": "openai/gpt-oss-20b", "use_rag": False},
+        json={"message": "Say something", "model_id": "openai/gpt-oss-20b", "use_rag": False},
     )
     name, data = _events(r)[-1]
     assert name == "error"

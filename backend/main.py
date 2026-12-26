@@ -39,6 +39,7 @@ import db  # noqa: E402
 import ingest  # noqa: E402
 import pdfs  # noqa: E402
 import rag  # noqa: E402
+import smalltalk  # noqa: E402
 import store  # noqa: E402
 import vision  # noqa: E402
 import voice  # noqa: E402
@@ -315,10 +316,14 @@ def _retrieve(device_id: str, query: str):
 
 def _prepare(body: ChatRequest, model_id: str, device_id: str):
     """Retrieval and prompt building. Returns a canned answer dict, or (messages, sources)."""
+    has_documents = body.use_rag and app_db.has_documents(device_id)
+    small_talk = smalltalk.reply(body.message, model_id, body.use_rag, has_documents)
+    if small_talk:
+        return _canned(small_talk)
     history = rag.trim_history([rag.Turn(h.role, h.content) for h in body.history])
     context = None
     if body.use_rag:
-        if not app_db.has_documents(device_id):
+        if not has_documents:
             return _canned(rag.EMPTY_KB_MESSAGE)
         query = rag.retrieval_query(body.message, history)
         nodes = _retrieve(device_id, query)
