@@ -88,6 +88,12 @@ CREATE TABLE IF NOT EXISTS pdf_regions (
     regions    TEXT NOT NULL,          -- JSON, see ingest.page_regions
     PRIMARY KEY (device_id, doc_id, page)
 );
+CREATE TABLE IF NOT EXISTS document_notes (
+    device_id  TEXT NOT NULL,
+    doc_id     TEXT NOT NULL,
+    note       TEXT NOT NULL,          -- shown to the user, e.g. about images that couldn't be read
+    PRIMARY KEY (device_id, doc_id)
+);
 """
 
 
@@ -97,6 +103,7 @@ class Document:
     file_name: str
     chunks: int
     created_at: float
+    note: Optional[str] = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -104,7 +111,14 @@ class Document:
             "file_name": self.file_name,
             "chunks": self.chunks,
             "created_at": self.created_at,
+            "note": self.note,
         }
+
+
+_SELECT_DOCUMENT = (
+    "SELECT d.doc_id, d.file_name, d.chunks, d.created_at, n.note FROM documents d "
+    "LEFT JOIN document_notes n ON n.device_id = d.device_id AND n.doc_id = d.doc_id "
+)
 
 
 class _Database(Protocol):
@@ -252,7 +266,7 @@ class AppDB:
 
     def find_by_hash(self, device_id: str, sha256: str) -> Optional[Document]:
         rows = self._all(
-            "SELECT doc_id, file_name, chunks, created_at FROM documents WHERE device_id = ? AND sha256 = ?",
+            _SELECT_DOCUMENT + "WHERE d.device_id = ? AND d.sha256 = ?",
             (device_id, sha256),
         )
         return Document(**rows[0]) if rows else None
@@ -266,16 +280,19 @@ class AppDB:
         )
         return added == 1
 
+    def save_note(self, device_id: str, doc_id: str, note: str) -> None:
+        self._exec("INSERT INTO document_notes (device_id, doc_id, note) VALUES (?, ?, ?)", (device_id, doc_id, note))
+
     def list_documents(self, device_id: str) -> list[Document]:
         rows = self._all(
-            "SELECT doc_id, file_name, chunks, created_at FROM documents WHERE device_id = ? ORDER BY created_at",
+            _SELECT_DOCUMENT + "WHERE d.device_id = ? ORDER BY d.created_at",
             (device_id,),
         )
         return [Document(**r) for r in rows]
 
     def get_document(self, device_id: str, doc_id: str) -> Optional[Document]:
         rows = self._all(
-            "SELECT doc_id, file_name, chunks, created_at FROM documents WHERE device_id = ? AND doc_id = ?",
+            _SELECT_DOCUMENT + "WHERE d.device_id = ? AND d.doc_id = ?",
             (device_id, doc_id),
         )
         return Document(**rows[0]) if rows else None
@@ -285,10 +302,11 @@ class AppDB:
         self._exec("DELETE FROM figures WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
         self.delete_pdf(device_id, doc_id)
         self._exec("DELETE FROM pdf_regions WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
+        self._exec("DELETE FROM document_notes WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
 
     def delete_documents(self, device_id: str) -> None:
         self._exec("DELETE FROM documents WHERE device_id = ?", (device_id,))
-        for table in ("figures", "pdfs", "pdf_parts", "pdf_regions"):
+        for table in ("figures", "pdfs", "pdf_parts", "pdf_regions", "document_notes"):
             self._exec(f"DELETE FROM {table} WHERE device_id = ?", (device_id,))
 
     # -- original PDFs -----------------------------------------------------
@@ -332,7 +350,7 @@ class AppDB:
 
     def prune_orphan_pdfs(self) -> None:
         """Remove files whose document is gone, e.g. cleared while it was still being indexed."""
-        for table in ("pdfs", "pdf_parts", "pdf_regions"):
+        for table in ("pdfs", "pdf_parts", "pdf_regions", "document_notes"):
             self._exec(
                 f"DELETE FROM {table} WHERE NOT EXISTS (SELECT 1 FROM documents d "
                 f"WHERE d.device_id = {table}.device_id AND d.doc_id = {table}.doc_id) "

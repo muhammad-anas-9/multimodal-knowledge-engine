@@ -559,25 +559,38 @@ def _index_documents(device_id: str, doc_id: str, file_name: str, documents) -> 
     return len(nodes)
 
 
-async def _describe_figures(device_id: str, doc_id: str, parsed: ingest.ParsedDocument) -> tuple[list, int]:
+async def _describe_figures(job_id: str, device_id: str, doc_id: str, parsed: ingest.ParsedDocument) -> tuple[list, int]:
     """Describe figures with the vision model. Returns (Documents to index, tokens used).
 
     Adds each figure's position to ``parsed.regions``.
     """
     documents, tokens = [], 0
     regions = parsed.regions
+    give_up_at = time.monotonic() + vision.MAX_WAIT_SECONDS
+
+    async def on_wait() -> None:
+        await run_in_threadpool(app_db.update_job, job_id, "processing", _WAITING_FOR_VISION)
+
     for figure in parsed.figures:
         if await run_in_threadpool(app_db.used, device_id) + tokens >= settings.device_token_limit:
             logger.info("Token budget reached; skipping remaining figures")
             break
         try:
-            description = await run_in_threadpool(vision.describe, figure.data)
-            thumbnail = await run_in_threadpool(vision.thumbnail_data_url, figure.data)
+            description = await vision.describe_with_retry(figure.data, give_up_at, on_wait)
+        except vision.VisionBusy:
+            logger.warning("Vision rate limit won't clear in time; skipping remaining figures")
+            break
         except Exception:
             logger.warning("Could not describe figure %s", figure.name, exc_info=True)
             continue
         tokens += description.tokens
         if not description.text:
+            logger.warning("Empty description for figure %s", figure.name)
+            continue
+        try:
+            thumbnail = await run_in_threadpool(vision.thumbnail_data_url, figure.data)
+        except Exception:
+            logger.warning("Could not make a thumbnail of figure %s", figure.name, exc_info=True)
             continue
         figure_id = uuid.uuid4().hex
         await run_in_threadpool(app_db.add_figure, device_id, figure_id, doc_id, figure.page, thumbnail)
@@ -590,6 +603,23 @@ async def _describe_figures(device_id: str, doc_id: str, parsed: ingest.ParsedDo
             )
         )
     return documents, tokens
+
+
+_WAITING_FOR_VISION = "Images are taking longer than usual to read. Waiting to try again."
+
+
+def _missing_images_note(unread: int, extra: int) -> str | None:
+    """What to tell the user about images that answers won't include."""
+    notes = []
+    if unread:
+        subject, them = ("1 image", "it") if unread == 1 else (f"{unread} images", "them")
+        notes.append(
+            f"{subject} couldn't be read, so answers won't include {them}. "
+            "To try again, remove this document and upload it later."
+        )
+    if extra:
+        notes.append(f"Only the first {vision.MAX_FIGURES_PER_DOCUMENT} images in a document are read; {extra} more left out.")
+    return " ".join(notes) or None
 
 
 def _discard_document(device_id: str, doc_id: str) -> None:
@@ -627,19 +657,26 @@ async def _process_upload(job_id: str, device_id: str, file_name: str, sha256: s
             )
             return
 
-        figure_docs, vision_tokens = await _describe_figures(device_id, doc_id, parsed)
+        figure_docs, vision_tokens = await _describe_figures(job_id, device_id, doc_id, parsed)
         if vision_tokens:
             await run_in_threadpool(app_db.add, device_id, vision_tokens)
         documents = [d for d in parsed.pages if d.text.strip()] + figure_docs
+        unread = len(parsed.figures) - len(figure_docs) + parsed.failed_figures
         if not documents:
-            await run_in_threadpool(
-                app_db.update_job, job_id, "failed", "We couldn't find any readable content in that document."
+            detail = (
+                "We couldn't read the images in that file right now. Please try again later."
+                if unread
+                else "We couldn't find any readable content in that document."
             )
+            await run_in_threadpool(app_db.update_job, job_id, "failed", detail)
             return
         if suffix == ".pdf":
             await run_in_threadpool(_keep_pdf, device_id, doc_id, path)
             await run_in_threadpool(_save_regions, device_id, doc_id, parsed.regions)
         chunks = await run_in_threadpool(_index_documents, device_id, doc_id, file_name, documents)
+        note = _missing_images_note(unread, parsed.extra_figures)
+        if note:
+            await run_in_threadpool(app_db.save_note, device_id, doc_id, note)
         saved_id = doc_id
         if not await run_in_threadpool(app_db.add_document, device_id, doc_id, file_name, sha256, chunks):
             # The same file finished in a parallel upload: keep that copy.
@@ -648,7 +685,12 @@ async def _process_upload(job_id: str, device_id: str, file_name: str, sha256: s
             saved_id = existing.doc_id if existing else doc_id
         await run_in_threadpool(app_db.update_job, job_id, "done", None, saved_id)
         logger.info(
-            "Indexed upload job=%s chunks=%s figures=%s vision_tokens=%s", job_id, chunks, len(figure_docs), vision_tokens
+            "Indexed upload job=%s chunks=%s figures=%s unread=%s vision_tokens=%s",
+            job_id,
+            chunks,
+            len(figure_docs),
+            unread,
+            vision_tokens,
         )
     except Exception:
         logger.exception("Indexing failed job=%s", job_id)

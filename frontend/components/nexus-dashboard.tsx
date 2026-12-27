@@ -184,7 +184,7 @@ export function Sidebar({
   open,
   onClose,
 }: SidebarProps) {
-  const { documents, uploading, uploadStatus, uploadError, deletingId, clearing } = knowledgeBase
+  const { documents, uploading, uploadStatus, uploadDetail, uploadError, deletingId, clearing } = knowledgeBase
   const [dragging, setDragging] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const isDesktop = useIsDesktop()
@@ -334,7 +334,7 @@ export function Sidebar({
               )}
               <p className="mt-2 text-sm font-medium text-sidebar-foreground">{uploadLabel}</p>
               <p id="upload-hint" className="mt-1 text-xs text-muted-foreground">
-                Click or drop a file. PDF, Office, text or image, up to 20 MB.
+                {(uploading && uploadDetail) || 'Click or drop a file. PDF, Office, text or image, up to 20 MB.'}
               </p>
             </button>
             {uploadError && (
@@ -347,21 +347,29 @@ export function Sidebar({
                 {documents.map((doc) => (
                   <li
                     key={doc.doc_id}
-                    className="flex items-center gap-2 rounded-md border border-sidebar-border bg-sidebar-accent/50 px-2 py-1.5 text-xs"
+                    className="rounded-md border border-sidebar-border bg-sidebar-accent/50 px-2 py-1.5 text-xs"
                   >
-                    <FileText className="size-3.5 shrink-0 text-muted-foreground" />
-                    <span className="flex-1 truncate text-sidebar-foreground" title={doc.file_name}>
-                      {doc.file_name}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => knowledgeBase.remove(doc)}
-                      disabled={deletingId === doc.doc_id}
-                      aria-label={`Remove ${doc.file_name}`}
-                      className="rounded p-0.5 text-muted-foreground hover:text-destructive disabled:opacity-50"
-                    >
-                      {deletingId === doc.doc_id ? <Loader2 className="size-3.5 animate-spin" /> : <X className="size-3.5" />}
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span className="flex-1 truncate text-sidebar-foreground" title={doc.file_name}>
+                        {doc.file_name}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => knowledgeBase.remove(doc)}
+                        disabled={deletingId === doc.doc_id}
+                        aria-label={`Remove ${doc.file_name}`}
+                        className="rounded p-0.5 text-muted-foreground hover:text-destructive disabled:opacity-50"
+                      >
+                        {deletingId === doc.doc_id ? <Loader2 className="size-3.5 animate-spin" /> : <X className="size-3.5" />}
+                      </button>
+                    </div>
+                    {doc.note && (
+                      <p className="mt-1.5 flex gap-1.5 leading-relaxed text-amber-400">
+                        <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                        <span className="min-w-0">{doc.note}</span>
+                      </p>
+                    )}
                   </li>
                 ))}
               </ul>

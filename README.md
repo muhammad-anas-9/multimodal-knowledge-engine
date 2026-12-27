@@ -8,6 +8,8 @@ stored in Qdrant, and answered by Groq-hosted models with numbered citations.
 PDFs) are described by a Groq vision model (`VISION_MODEL`, default
 `qwen/qwen3.8-27b`). The descriptions are indexed next to the page text, so
 questions about a chart find it, and the answer shows the image as a source.
+When Groq's rate limit is reached the upload waits and retries, and the document
+list says if any image still couldn't be read.
 
 **Voice:** tap the mic, ask out loud, and the text appears in the chat box to
 check before sending. Recordings go to Whisper on Groq and aren't stored by the
