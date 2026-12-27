@@ -26,6 +26,7 @@ export function useKnowledgeBase(deviceId: string, onCleared: () => void) {
   const [documents, setDocuments] = useState<IndexedDocument[]>([])
   const [uploading, setUploading] = useState(false)
   const [uploadStatus, setUploadStatus] = useState<UploadJob['status'] | null>(null)
+  const [uploadDetail, setUploadDetail] = useState<string | null>(null)
   const [uploadingName, setUploadingName] = useState<string | null>(null)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
@@ -46,9 +47,17 @@ export function useKnowledgeBase(deviceId: string, onCleared: () => void) {
       setUploadError(null)
       try {
         if (!deviceId) throw new Error('Your session is still starting. Please try again in a moment.')
-        const result = await uploadDocument(file, setUploadStatus)
+        const result = await uploadDocument(file, (status, detail) => {
+          setUploadStatus(status)
+          setUploadDetail(detail ?? null)
+        })
         if (result.status === 'duplicate') {
           toast.info(`${result.document.file_name} is already in your knowledge base.`)
+        } else if (result.document.note) {
+          toast.warning(`${result.document.file_name} is ready, but some images are missing.`, {
+            description: result.document.note,
+            duration: 10_000,
+          })
         } else {
           toast.success(`${result.document.file_name} is indexed and ready.`)
         }
@@ -60,6 +69,7 @@ export function useKnowledgeBase(deviceId: string, onCleared: () => void) {
       } finally {
         setUploading(false)
         setUploadStatus(null)
+        setUploadDetail(null)
         setUploadingName(null)
       }
     },
@@ -113,6 +123,7 @@ export function useKnowledgeBase(deviceId: string, onCleared: () => void) {
     documents,
     uploading,
     uploadStatus,
+    uploadDetail,
     uploadingName,
     uploadError,
     deletingId,

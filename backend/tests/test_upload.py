@@ -2,6 +2,8 @@ import io
 import time
 from types import SimpleNamespace
 
+import httpx
+import openai
 import pytest
 from PIL import Image
 
@@ -49,6 +51,7 @@ class BrokenParser:
 
 @pytest.fixture(autouse=True)
 def fake_parser(app_module, monkeypatch):
+    monkeypatch.setattr(vision, "_resume_at", 0.0)
     monkeypatch.setattr(ingest, "make_parser", lambda: FakeParser())
     monkeypatch.setattr(
         vision, "describe", lambda data: vision.ImageDescription("A bar chart of revenue: 2023 is 10, 2024 is 12.", 2100)
@@ -199,8 +202,112 @@ def test_vision_failure_does_not_fail_upload(client, session, monkeypatch):
     monkeypatch.setattr(vision, "describe", boom)
     r = client.post("/api/upload", headers=session, files={"file": ("photo.jpg", _jpeg(), "image/jpeg")})
     job = _wait(client, session, r.json()["job_id"])
-    # No text and no description: a clear failure, not a crash.
-    assert job["status"] == "done" or "readable content" in job["detail"]
+    # The page text is kept, with a note about the image.
+    assert job["status"] == "done", job
+    assert "1 image couldn't be read" in job["document"]["note"]
+
+
+def _rate_limited(retry_after):
+    headers = {} if retry_after is None else {"retry-after": str(retry_after)}
+    response = httpx.Response(429, headers=headers, request=httpx.Request("POST", "https://groq.test"))
+    return openai.RateLimitError("rate limit", response=response, body=None)
+
+
+def _figures(monkeypatch, count):
+    names = [f"img_{i}.png" for i in range(count)]
+    pages = [page(1, "Intro.", images=[(n, 600, 400) for n in names])]
+    monkeypatch.setattr(FakeParser, "result", FakeResult(pages, {n: png_bytes() for n in names}))
+
+
+def _describe_with(monkeypatch, outcomes):
+    """Make vision.describe raise or return each outcome in turn, then succeed."""
+    calls, outcomes = [], list(outcomes)
+
+    def describe(data):
+        calls.append(data)
+        outcome = outcomes.pop(0) if outcomes else vision.ImageDescription("A chart.", 100)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(vision, "describe", describe)
+    return calls
+
+
+def test_rate_limited_images_are_retried_until_all_are_read(client, session, monkeypatch):
+    _figures(monkeypatch, 3)
+    calls = _describe_with(monkeypatch, [vision.ImageDescription("A chart.", 100), _rate_limited(0), _rate_limited(0)])
+    r = _upload(client, session, data=b"%PDF-1.4 busy")
+    job = _wait(client, session, r.json()["job_id"])
+    assert job["status"] == "done", job
+    assert job["document"]["chunks"] == 4 and job["document"]["note"] is None
+    assert len(calls) == 5
+
+
+def test_upload_says_when_it_is_waiting_for_images(client, session, monkeypatch):
+    _figures(monkeypatch, 1)
+    _describe_with(monkeypatch, [_rate_limited(1)])
+    job_id = _upload(client, session, data=b"%PDF-1.4 waiting").json()["job_id"]
+    details, deadline = set(), time.time() + 10
+    while time.time() < deadline:
+        job = client.get(f"/api/upload/{job_id}", headers=session).json()
+        details.add(job["detail"])
+        if job["status"] == "done":
+            break
+        time.sleep(0.05)
+    assert job["status"] == "done" and job["detail"] is None
+    assert any(d and "longer than usual" in d for d in details)
+
+
+def test_images_still_missing_after_the_wait_are_noted(client, session, monkeypatch):
+    _figures(monkeypatch, 3)
+    calls = _describe_with(monkeypatch, [vision.ImageDescription("A chart.", 100), _rate_limited(3600)])
+    job = _wait(client, session, _upload(client, session, data=b"%PDF-1.4 daily").json()["job_id"])
+    assert job["status"] == "done", job
+    assert job["document"]["chunks"] == 2
+    assert "2 images couldn't be read" in job["document"]["note"]
+    assert len(calls) == 2  # no point in trying the third image
+    # The note is still there after a page reload, and goes away with the document.
+    assert client.get("/api/documents", headers=session).json()["documents"][0]["note"] == job["document"]["note"]
+    client.delete(f"/api/documents/{job['document']['doc_id']}", headers=session)
+    import main
+
+    assert main.app_db._all("SELECT 1 FROM document_notes WHERE device_id = ?", (session["X-Device-Id"],)) == []
+
+
+def test_connection_error_is_retried_once(client, session, monkeypatch):
+    async def no_sleep(_):
+        pass
+
+    monkeypatch.setattr(vision, "asyncio", SimpleNamespace(sleep=no_sleep))
+    error = openai.APIConnectionError(request=httpx.Request("POST", "https://groq.test"))
+    _figures(monkeypatch, 2)
+    calls = _describe_with(monkeypatch, [error, vision.ImageDescription("A chart.", 100), error, error])
+    job = _wait(client, session, _upload(client, session, data=b"%PDF-1.4 flaky").json()["job_id"])
+    assert len(calls) == 4
+    assert "1 image couldn't be read" in job["document"]["note"]
+
+
+def test_images_beyond_the_limit_are_noted(client, session, monkeypatch):
+    monkeypatch.setattr(vision, "MAX_FIGURES_PER_DOCUMENT", 2)
+    _figures(monkeypatch, 5)
+    job = _wait(client, session, _upload(client, session, data=b"%PDF-1.4 many").json()["job_id"])
+    assert job["document"]["chunks"] == 3
+    assert "first 2 images" in job["document"]["note"] and "3 more" in job["document"]["note"]
+
+
+def test_image_file_that_cannot_be_read_asks_to_try_later(client, session, monkeypatch):
+    monkeypatch.setattr(FakeParser, "result", FakeResult([page(1, "")]))
+    _describe_with(monkeypatch, [_rate_limited(3600)])
+    r = client.post("/api/upload", headers=session, files={"file": ("chart.png", png_bytes(), "image/png")})
+    job = _wait(client, session, r.json()["job_id"])
+    assert job["status"] == "failed" and "try again later" in job["detail"]
+
+
+def test_retry_after_header():
+    assert vision._retry_after(_rate_limited("7.5")) == 7.5
+    assert vision._retry_after(_rate_limited(None)) == vision._DEFAULT_RETRY_SECONDS
+    assert vision._retry_after(_rate_limited("nan")) == vision._DEFAULT_RETRY_SECONDS
 
 
 def _jpeg():
