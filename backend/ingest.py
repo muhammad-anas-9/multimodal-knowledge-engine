@@ -38,6 +38,8 @@ class ParsedDocument:
     figures: list[Figure] = field(default_factory=list)
     # Where each block of text sits on its page, for pages without selectable text (scans).
     regions: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    failed_figures: int = 0  # could not be downloaded from the parser
+    extra_figures: int = 0  # beyond MAX_FIGURES_PER_DOCUMENT
 
     @property
     def has_text(self) -> bool:
@@ -111,8 +113,6 @@ async def parse_document(path: str, suffix: str) -> ParsedDocument:
     for part in results:
         for page in part.pages:
             for image in page.images:
-                if len(parsed.figures) >= vision.MAX_FIGURES_PER_DOCUMENT:
-                    return parsed
                 if _SCREENSHOT.search(image.name or ""):
                     continue
                 if (
@@ -121,10 +121,14 @@ async def parse_document(path: str, suffix: str) -> ParsedDocument:
                     and (image.original_width < vision.MIN_FIGURE_PX or image.original_height < vision.MIN_FIGURE_PX)
                 ):
                     continue
+                if len(parsed.figures) >= vision.MAX_FIGURES_PER_DOCUMENT:
+                    parsed.extra_figures += 1
+                    continue
                 try:
                     data = await part.aget_image_data(image.name)
                 except Exception:  # noqa: BLE001 - one missing image shouldn't fail the upload
                     logger.warning("Could not download figure %s", image.name, exc_info=True)
+                    parsed.failed_figures += 1
                     continue
                 if vision.is_large_enough(data):
                     parsed.figures.append(Figure(page=page.page, data=data, name=image.name, box=_image_box(page, image)))

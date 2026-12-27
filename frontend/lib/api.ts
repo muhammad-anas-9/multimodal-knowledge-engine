@@ -44,6 +44,8 @@ export interface IndexedDocument {
   file_name: string;
   chunks: number;
   created_at: number;
+  /** Set when something was left out, such as images that couldn't be read. */
+  note?: string | null;
 }
 
 export interface UploadJob {
@@ -276,7 +278,7 @@ export async function checkReady(): Promise<boolean> {
 
 export async function uploadDocument(
   file: File,
-  onStatus?: (status: UploadJob["status"]) => void
+  onStatus?: (status: UploadJob["status"], detail?: string | null) => void
 ): Promise<UploadResult> {
   const formData = new FormData();
   formData.append("file", file);
@@ -292,7 +294,7 @@ export async function uploadDocument(
     await sleep(delay);
     delay = Math.min(delay * 1.5, 5000);
     const job: UploadJob = await (await deviceFetch(`/api/upload/${jobId}`, { method: "GET" })).json();
-    onStatus?.(job.status);
+    onStatus?.(job.status, job.detail);
     if (job.status === "done" && job.document) return { status: "done", document: job.document };
     if (job.status === "failed") throw new ApiError(job.detail ?? "Upload failed.", 422);
   }

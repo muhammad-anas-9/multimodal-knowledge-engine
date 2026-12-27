@@ -5,12 +5,18 @@ next to the answer.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
+import math
 import os
+import time
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any, Awaitable, Callable, Optional
+
+from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger("rag_api.vision")
 
@@ -19,6 +25,11 @@ VISION_MODEL = os.getenv("VISION_MODEL", "qwen/qwen3.8-27b").strip()
 MAX_FIGURES_PER_DOCUMENT = int(os.getenv("MAX_FIGURES_PER_DOCUMENT", "8"))
 # Skip icons, logos and decorations smaller than this (pixels, either side).
 MIN_FIGURE_PX = int(os.getenv("MIN_FIGURE_PX", "120"))
+# Groq's free plan allows about four images a minute, shared by the whole app.
+# When it says to wait, one document waits up to this long in total. Keep it well
+# below the 10 minutes the browser waits for an upload.
+MAX_WAIT_SECONDS = float(os.getenv("VISION_MAX_WAIT_SECONDS", "300"))
+_DEFAULT_RETRY_SECONDS = 20.0
 _MODEL_INPUT_PX = 1024
 _THUMBNAIL_PX = 360
 
@@ -35,6 +46,10 @@ Write plain prose and lists only. Do not speculate beyond what is visible."""
 class ImageDescription:
     text: str
     tokens: int
+
+
+class VisionBusy(Exception):
+    """The rate limit won't clear before the caller's deadline."""
 
 
 def enabled() -> bool:
@@ -84,7 +99,7 @@ def _client():
         api_key=os.getenv("GROQ_API_KEY"),
         base_url=os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
         timeout=60,
-        max_retries=1,
+        max_retries=0,  # describe_with_retry handles it
     )
 
 
@@ -113,3 +128,52 @@ def describe(data: bytes) -> ImageDescription:
     usage = getattr(response, "usage", None)
     tokens = getattr(usage, "total_tokens", None) or 2048 + len(text) // 4
     return ImageDescription(text=text, tokens=int(tokens))
+
+
+# Set when Groq says to wait. Shared, so parallel uploads all pause.
+_resume_at = 0.0
+
+
+def _retry_after(exc: Any) -> float:
+    try:
+        seconds = float(exc.response.headers.get("retry-after"))
+    except (AttributeError, TypeError, ValueError):
+        return _DEFAULT_RETRY_SECONDS
+    return max(seconds, 0.0) if math.isfinite(seconds) else _DEFAULT_RETRY_SECONDS
+
+
+async def describe_with_retry(
+    data: bytes, give_up_at: float, on_wait: Optional[Callable[[], Awaitable[None]]] = None
+) -> ImageDescription:
+    """describe(), waiting for the rate limit to clear and retrying one connection or server error.
+
+    ``give_up_at`` is a time.monotonic() value. Raises VisionBusy when the wait would pass it.
+    """
+    import openai
+
+    global _resume_at
+    retried = False
+    while True:
+        wait = _resume_at - time.monotonic()
+        if wait > 0:
+            if _resume_at > give_up_at:
+                raise VisionBusy
+            if on_wait:
+                await on_wait()
+            await asyncio.sleep(wait)
+            continue  # another upload may have extended the pause
+        try:
+            return await run_in_threadpool(describe, data)
+        except openai.RateLimitError as e:
+            seconds = _retry_after(e) + 1
+            logger.info("Vision rate limit reached; retry in %.0fs", seconds)
+            now = time.monotonic()
+            # Capped, so that a long daily limit is still checked again by later uploads.
+            _resume_at = max(_resume_at, now + min(seconds, 60))
+            if now + seconds > give_up_at:
+                raise VisionBusy from e
+        except (openai.APIConnectionError, openai.InternalServerError):
+            if retried:
+                raise
+            retried = True
+            await asyncio.sleep(2)
