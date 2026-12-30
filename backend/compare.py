@@ -123,6 +123,15 @@ def _topic(message: str) -> str:
     return " ".join(w for w in words if w not in keywords.STOPWORDS and w not in _FILLER and len(w) > 2)
 
 
+def _oldest_first(documents: Sequence[db.Document]) -> tuple[db.Document, db.Document]:
+    """By the numbers in names like "lease 2025" and "lease 2026", otherwise by upload time."""
+    names = [_plain(PurePath(d.file_name).stem) for d in documents]
+    numbers = [[int(n) for n in re.findall(r"\d+", name)] for name in names]
+    if re.sub(r"\d+", "#", names[0]) == re.sub(r"\d+", "#", names[1]) and numbers[0] > numbers[1]:
+        documents = documents[::-1]
+    return documents[0], documents[1]
+
+
 @dataclass
 class Request:
     documents: Optional[tuple[db.Document, db.Document]]  # None: ask which two are meant
@@ -149,7 +158,7 @@ def detect(message: str, documents: Sequence[db.Document], chosen: Sequence[str]
     about_documents = bool(_DOCUMENTS.search(text) or _THESE_TWO.match(text))
     # With exactly two documents, "What changed?" is clear enough.
     if len(documents) == 2 and (about_documents or not topic):
-        return Request((documents[0], documents[1]), topic)
+        return Request(_oldest_first(documents), topic)
     # A topic across many documents is something the normal search handles.
     return Request(None, "") if about_documents and not topic else None
 
@@ -158,7 +167,8 @@ def detect(message: str, documents: Sequence[db.Document], chosen: Sequence[str]
 # Finding the differences
 # ---------------------------------------------------------------------------
 
-_HEADING = re.compile(r"^#{1,6}\s+")
+# "## Rent", or a line that's all bold: the parser doesn't always tell them apart.
+_HEADING = re.compile(r"^#{1,6}\s+|^(?=(\*\*\*?|__)[^*_]+\1$)")
 _NUMBERING = re.compile(
     r"^(?:(?:§|art\.|article|section|clause|artikel|abschnitt|ziffer)\s*)?\d{1,2}(?:\.\d{1,2})*[.):]?\s+", re.I
 )
@@ -209,7 +219,7 @@ def split_units(text: str) -> list[Unit]:
             continue
         if _HEADING.match(line):
             # Clauses get new numbers whenever one is added, which isn't a change in itself.
-            title = _HEADING.sub("", line)
+            title = _HEADING.sub("", line).strip("*_ ")
             units.append(Unit(line, _key(_NUMBERING.sub("", title) or title), heading=True))
         elif line.startswith("|"):
             if _TABLE_RULE.match(line):
