@@ -22,7 +22,7 @@ _STEMMERS = (SnowballStemmer("german"), SnowballStemmer("english"))
 _K1, _B, _AVERAGE_WORDS = 1.2, 0.75, 120
 
 # Words that say nothing about the topic, in the two languages with stemming.
-_STOPWORDS = frozenset(
+STOPWORDS = frozenset(
     """
     a about after all also am an and any are as at be because been before being but by can could did do does doing down
     during each for from further get had has have having he her here hers him his how i if in into is it its just me
@@ -49,7 +49,7 @@ def _terms(text: str) -> list[str]:
         if len(parts) > 1:
             terms.append(word)
         for part in parts:
-            if part in _STOPWORDS or (len(part) == 1 and not part.isdigit()):
+            if part in STOPWORDS or (len(part) == 1 and not part.isdigit()):
                 continue
             # The language isn't known, so index both stems. They're usually the same.
             terms.extend({stemmer.stem_word(part) for stemmer in _STEMMERS})

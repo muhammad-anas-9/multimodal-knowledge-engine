@@ -16,6 +16,7 @@ import {
   ChevronDown,
   ChevronUp,
   FileText,
+  GitCompareArrows,
   Loader2,
   Mail,
   Menu,
@@ -28,6 +29,7 @@ import {
   X,
 } from 'lucide-react'
 import { CitedMarkdown, type OpenCitation } from '@/components/cited-markdown'
+import { CompareDialog } from '@/components/compare-dialog'
 import { DocumentOverviewCard, overviewOf, type DocumentOverview } from '@/components/document-overview'
 import { isPdf, PdfViewer, type CitationTarget } from '@/components/pdf-viewer'
 import { Button } from '@/components/ui/button'
@@ -48,7 +50,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { SAMPLE_DOCUMENT, type KnowledgeBase } from '@/hooks/use-knowledge-base'
 import { useVoiceInput } from '@/hooks/use-voice-input'
-import { ApiError, checkReady, getUsage, streamChatMessage, type HistoryTurn, type Source } from '@/lib/api'
+import { ApiError, checkReady, getUsage, streamChatMessage, type Comparison, type HistoryTurn, type Source } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
 interface Message {
@@ -57,6 +59,7 @@ interface Message {
   content: string
   thoughtProcess?: string
   sources?: Source[]
+  comparison?: Comparison
   pending?: boolean
   /** The user stopped this answer before it was finished. */
   stopped?: boolean
@@ -91,6 +94,8 @@ const DOCUMENT_PROMPTS = [
   'Describe the charts and images in my documents',
   'What questions can my documents answer?',
 ]
+// Shown first when there are exactly two documents, so it's clear which ones are meant.
+const COMPARE_PROMPT = 'What are the differences between my two documents?'
 const DIRECT_PROMPTS = [
   'Explain retrieval-augmented generation in simple terms',
   'Compare vector search and keyword search in a table',
@@ -108,7 +113,7 @@ const MARKDOWN_CLASSES = cn(
   'prose-code:rounded prose-code:bg-muted prose-code:px-1 prose-code:py-0.5 prose-code:font-normal prose-code:before:content-none prose-code:after:content-none',
   'prose-pre:border prose-pre:border-border prose-pre:bg-card [&_pre_code]:bg-transparent [&_pre_code]:p-0',
   '[&_table]:block [&_table]:w-fit [&_table]:max-w-full [&_table]:overflow-x-auto prose-table:my-4 prose-table:text-sm prose-table:leading-6',
-  'prose-thead:border-border prose-tr:border-border prose-th:py-2 prose-th:pr-6 prose-th:pl-0 prose-th:text-left prose-th:font-medium prose-th:text-muted-foreground prose-td:min-w-28 prose-td:py-2 prose-td:pr-6 prose-td:pl-0 prose-td:align-top',
+  'prose-thead:border-border prose-tr:border-border prose-th:py-2 prose-th:pr-6 prose-th:pl-0 prose-th:text-left prose-th:font-medium prose-th:text-muted-foreground prose-th:[overflow-wrap:anywhere] prose-td:min-w-24 sm:prose-td:min-w-28 prose-td:py-2 prose-td:pr-6 prose-td:pl-0 prose-td:align-top',
   '[&>*:first-child]:mt-0 [&>*:last-child]:mb-0'
 )
 
@@ -558,7 +563,7 @@ export function ChatArea({
   const updateMessage = (id: string, patch: (m: Message) => Partial<Message>) =>
     setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch(m) } : m)))
 
-  const handleSendMessage = async (text: string = inputValue) => {
+  const handleSendMessage = async (text: string = inputValue, compare?: [string, string]) => {
     if (loading || !text.trim()) return
 
     if (currentDeviceTokens >= tokenLimit) {
@@ -581,7 +586,8 @@ export function ChatArea({
     const answer = new AbortController()
     answerRef.current = answer
 
-    setInputValue('')
+    // Comparing from the dialog keeps what's typed in the box.
+    if (!compare) setInputValue('')
     setError(null)
     setLoading(true)
     setMessages((prev) => [
@@ -611,13 +617,15 @@ export function ChatArea({
             }))
           },
         },
-        answer.signal
+        answer.signal,
+        compare
       )
 
       updateMessage(assistantId, () => ({
         content: response.text,
         thoughtProcess: response.thought_process ?? undefined,
         sources: response.sources ?? [],
+        comparison: response.comparison,
         pending: false,
       }))
       setCurrentDeviceTokens((prev) => response.tokens_used_total ?? prev + response.tokens_used_this_turn)
@@ -788,6 +796,13 @@ export function ChatArea({
                 </Button>
               </>
             )}
+            {ragEnabled && !recording && knowledgeBase.documents.length > 1 && (
+              <CompareDialog
+                documents={knowledgeBase.documents}
+                disabled={loading || isLimitReached || !deviceId}
+                onCompare={(message, ids) => void handleSendMessage(message, ids)}
+              />
+            )}
             {voice.available && (
               <Button
                 variant={recording ? 'destructive' : 'ghost'}
@@ -865,6 +880,12 @@ function AssistantMessage({ message, onOpenCitation }: { message: Message; onOpe
           </CollapsibleContent>
         </Collapsible>
       )}
+      {message.comparison && (
+        <p className="flex items-start gap-2 text-xs text-muted-foreground">
+          <GitCompareArrows className="mt-px size-3.5 shrink-0 text-primary" aria-hidden="true" />
+          <span className="min-w-0 break-words">Comparing {message.comparison.documents.join(' and ')}</span>
+        </p>
+      )}
       {message.content && (
         <div className={MARKDOWN_CLASSES}>
           <CitedMarkdown sources={sources} onOpen={onOpenCitation}>
@@ -872,6 +893,12 @@ function AssistantMessage({ message, onOpenCitation }: { message: Message; onOpe
           </CitedMarkdown>
           {message.pending && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-primary align-middle" />}
         </div>
+      )}
+      {message.comparison?.note && (
+        <p className="flex items-start gap-2 text-xs leading-relaxed text-amber-400">
+          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0">{message.comparison.note}</span>
+        </p>
       )}
       {message.stopped && <p className="text-xs text-muted-foreground">You stopped this answer.</p>}
       {sources.length > 0 && !message.pending && (
@@ -936,7 +963,8 @@ function EmptyState({
   // Questions written for the newest documents, when there are any.
   const ownQuestions = [...documents].reverse().flatMap((doc) => doc.questions ?? []).slice(0, 4)
   const documentPrompts = hasSample ? SAMPLE_PROMPTS : ownQuestions.length > 0 ? ownQuestions : DOCUMENT_PROMPTS
-  const prompts = ragEnabled ? documentPrompts : DIRECT_PROMPTS
+  const ragPrompts = documents.length === 2 ? [COMPARE_PROMPT, ...documentPrompts.slice(0, 3)] : documentPrompts
+  const prompts = ragEnabled ? ragPrompts : DIRECT_PROMPTS
 
   return (
     <div className="flex min-h-full items-center justify-center">

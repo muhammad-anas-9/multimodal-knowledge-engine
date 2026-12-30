@@ -9,7 +9,7 @@ import time
 import uuid
 import warnings
 from pathlib import Path
-from typing import Any, List, Literal
+from typing import Annotated, Any, List, Literal
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", module="pydantic")
@@ -33,6 +33,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 
 # Security settings read the environment, so import them after load_dotenv.
+import compare  # noqa: E402
 import db  # noqa: E402
 import embeddings  # noqa: E402
 import ingest  # noqa: E402
@@ -281,6 +282,8 @@ class ChatRequest(BaseModel):
     use_rag: bool = True
     # Earlier turns of the conversation, oldest first. The server trims it.
     history: List[HistoryItem] = Field(default_factory=list, max_length=40)
+    # Two document ids to compare. A message can also ask for a comparison in words.
+    compare: List[Annotated[str, Field(max_length=64)]] | None = Field(default=None, min_length=2, max_length=2)
 
 
 def _retrieve(device_id: str, query: str) -> list[NodeWithScore]:
@@ -288,8 +291,36 @@ def _retrieve(device_id: str, query: str) -> list[NodeWithScore]:
     return [NodeWithScore(node=TextNode(text=h.text, metadata=h.metadata), score=h.similarity) for h in hits]
 
 
+def _prepare_comparison(body: ChatRequest, model_id: str, device_id: str):
+    """Like _prepare, for a message that compares two documents. None if it's a normal question."""
+    documents = app_db.list_documents(device_id)
+    chosen = body.compare or []
+    if chosen and (chosen[0] == chosen[1] or not {d.doc_id for d in documents}.issuperset(chosen)):
+        raise HTTPException(status_code=404, detail="Pick two different documents from your list to compare.")
+    asked = compare.detect(body.message, documents, chosen)
+    if asked is None:
+        return None
+    if asked.documents is None:
+        return _canned(compare.WHICH_TWO_MESSAGE.format(count=len(documents)))
+    found = compare.build(qdrant_client, embedder, device_id, asked.documents, asked.topic, model_id)
+    info = {"comparison": {"documents": list(found.names), "note": found.note}}
+    logger.info("Comparing: versions=%s sections=%s partial=%s", found.versions, len(found.sections), found.partial)
+    if not found.sections:
+        a, b = found.names
+        return {**_canned(compare.SAME_TEXT_MESSAGE.format(a=a, b=b)), **info}
+    messages, sources = compare.build_messages(found, body.message, model_id)
+    _add_thumbnails(device_id, sources)
+    return messages, sources, info
+
+
+def _add_thumbnails(device_id: str, sources: list[rag.Source]) -> None:
+    thumbnails = app_db.figure_thumbnails(device_id, [s.figure_id for s in sources if s.figure_id])
+    for source in sources:
+        source.image = thumbnails.get(source.figure_id or "")
+
+
 def _prepare(body: ChatRequest, model_id: str, device_id: str):
-    """Retrieval and prompt building. Returns a canned answer dict, or (messages, sources)."""
+    """Retrieval and prompt building. Returns a canned answer dict, or (messages, sources, extra answer fields)."""
     has_documents = body.use_rag and app_db.has_documents(device_id)
     small_talk = smalltalk.reply(body.message, model_id, body.use_rag, has_documents)
     if small_talk:
@@ -299,19 +330,20 @@ def _prepare(body: ChatRequest, model_id: str, device_id: str):
     if body.use_rag:
         if not has_documents:
             return _canned(rag.EMPTY_KB_MESSAGE)
+        comparison = _prepare_comparison(body, model_id, device_id)
+        if comparison:
+            return comparison
         query = rag.retrieval_query(body.message, history)
         nodes = _retrieve(device_id, query)
         context = rag.build_context(rag.select_nodes(nodes, query))
-        thumbnails = app_db.figure_thumbnails(device_id, [s.figure_id for s in context.sources if s.figure_id])
-        for source in context.sources:
-            source.image = thumbnails.get(source.figure_id or "")
+        _add_thumbnails(device_id, context.sources)
         if not context.sources:
             logger.info("No chunk passed the similarity cutoff (top=%s)", _top_score(nodes))
             return _canned(rag.NOT_FOUND_MESSAGE)
         logger.info("Retrieved %s chunks, scores=%s", len(context.sources), [s.score for s in context.sources])
 
     messages = rag.build_messages(rag.build_system_prompt(model_id, body.use_rag), history, body.message, context)
-    return messages, (context.sources if context else [])
+    return messages, (context.sources if context else []), {}
 
 
 def _answer(body: ChatRequest, model_id: str, device_id: str) -> dict:
@@ -319,9 +351,9 @@ def _answer(body: ChatRequest, model_id: str, device_id: str) -> dict:
     prepared = _prepare(body, model_id, device_id)
     if isinstance(prepared, dict):
         return prepared
-    messages, sources = prepared
+    messages, sources, extra = prepared
     response = rag.get_llm(model_id).chat(messages)
-    return rag.finalize(response, messages, sources).as_dict()
+    return {**rag.finalize(response, messages, sources).as_dict(), **extra}
 
 
 def _canned(text: str) -> dict:
@@ -436,6 +468,8 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
     request_id = _request_id(request)
     try:
         prepared = await run_in_threadpool(_prepare, body, model_id, device_id)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Retrieval failed request_id=%s", request_id)
         raise _llm_error_to_http(e) from e
@@ -448,7 +482,7 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
             yield _sse("done", {**prepared, **totals})
             return
 
-        messages, sources = prepared
+        messages, sources, extra = prepared
         yield _sse("sources", [s.as_dict() for s in sources])
         parts: list[str] = []
         reasoning: list[str] = []
@@ -484,7 +518,8 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
             total = await run_in_threadpool(app_db.add, device_id, answer.tokens_used)
             counted = True
             logger.info("Chat stream ok request_id=%s model=%s tokens=%s", request_id, model_id, answer.tokens_used)
-            yield _sse("done", {**answer.as_dict(), "tokens_used_total": total, "token_limit": settings.device_token_limit})
+            totals = {"tokens_used_total": total, "token_limit": settings.device_token_limit}
+            yield _sse("done", {**answer.as_dict(), **extra, **totals})
         except Exception as e:
             logger.exception("Chat stream failed request_id=%s model=%s", request_id, model_id)
             http = _llm_error_to_http(e)
@@ -556,7 +591,10 @@ def _index_documents(device_id: str, doc_id: str, file_name: str, documents) -> 
         doc.excluded_embed_metadata_keys = list({*doc.excluded_embed_metadata_keys, *private_keys})
         doc.excluded_llm_metadata_keys = list({*doc.excluded_llm_metadata_keys, *private_keys})
     nodes = rag.split_documents(documents)
-    passages = (store.Passage(n.get_content(), n.get_content(MetadataMode.EMBED), dict(n.metadata)) for n in nodes)
+    passages = (
+        store.Passage(n.get_content(), n.get_content(MetadataMode.EMBED), {**n.metadata, "position": position})
+        for position, n in enumerate(nodes)
+    )
     store.add_passages(qdrant_client, embedder, passages)
     return len(nodes)
 

@@ -65,3 +65,10 @@ test('keeps a sentence whole when the parser broke it into lines', () => {
     'The strongest quarter was Q4, driven by holiday gift subscriptions.',
   ])
 })
+
+test('an exact figure points at its row, even in another language', () => {
+  const passage = '## § 3 Miete\n\n| Position | Betrag |\n|---|---|\n| Grundmiete | 910,00 € |\n| Heizung | 95,00 € |\n| Gesamtbetrag | 1.125,00 € |'
+  const found = relevantSegments(passage, 'Base rent 910,00 €')
+  assert.equal(found.length, 1)
+  assert.match(found[0], /Grundmiete/)
+})

@@ -66,9 +66,10 @@ export function remarkCitations({ sourceIds }: { sourceIds: ReadonlySet<number> 
       cited = said.length
       return since.split(/\s+/).length >= 3 ? since : claimBefore(said)
     }
-    const visit = (node: Node, row: string | null) => {
+    const visit = (node: Node, row: string | null, sides?: string[]) => {
       if (!node.children) return
       const next: Node[] = []
+      let cell = 0
       for (const child of node.children) {
         if (child.type === 'text' && child.value) {
           for (const part of splitCitations(child.value, sourceIds)) {
@@ -96,7 +97,8 @@ export function remarkCitations({ sourceIds }: { sourceIds: ReadonlySet<number> 
             said = ''
             cited = 0
           }
-          visit(child, child.type === 'tableRow' ? withoutMarkers(plainText(child), sourceIds) : row)
+          if (child.type === 'tableRow') visit(child, withoutMarkers(plainText(child), sourceIds), sidesOf(child, sourceIds))
+          else visit(child, sides?.[cell++] ?? row)
         }
         next.push(child)
       }
@@ -104,6 +106,18 @@ export function remarkCitations({ sourceIds }: { sourceIds: ReadonlySet<number> 
     }
     visit(tree as Node, null)
   }
+}
+
+/**
+ * In a row that compares sources ("Rent | 845 € [1] | 910 € [2]"), each cell cites its
+ * own source, so its claim is the row's label and that cell. Undefined for other rows.
+ */
+function sidesOf(row: Node, sourceIds: ReadonlySet<number>): string[] | undefined {
+  const cells = (row.children ?? []).map(plainText)
+  const cited = cells.filter((cell) => splitCitations(cell, sourceIds).some((part) => part.type === 'citation'))
+  if (cited.length < 2) return undefined
+  const [label, ...values] = cells.map((cell) => withoutMarkers(cell, sourceIds))
+  return [label, ...values.map((value) => `${label} ${value}`)]
 }
 
 function plainText(node: Node): string {

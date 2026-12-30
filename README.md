@@ -30,6 +30,14 @@ written stays, the model stops working, and only that part counts as usage.
 passage highlighted. Scanned pages have no text to search, so they use the
 positions LlamaParse reports. Other file types show the excerpt as text.
 
+**Comparing:** ask "What changed between these two contracts?" or press the
+compare button and pick two documents. The answer is a table with a citation for
+each side. The app reads both documents in full and finds the differences itself,
+without a model: text that's the same in both is dropped, and only the rest is
+sent to be summarized, so nothing is missed because a search didn't find it and
+a comparison costs about as much as a normal question. If two documents differ in
+more places than fit (`COMPARE_MAX_CHARS`), the answer says how much it covers.
+
 **Search:** every question is searched two ways and the results are merged. One
 search compares meaning, with a multilingual model (`multilingual-e5-small`), so
 a German question can find an English passage. The other matches the words
@@ -163,7 +171,8 @@ CI runs the same checks on every push and pull request
 
 ```
 backend/    FastAPI app: main.py (routes), rag.py (prompting/retrieval), ingest.py (parsing),
-            vision.py (image descriptions), overview.py (upload summaries), voice.py (speech to text), store.py (Qdrant search),
+            compare.py (differences between two documents), overview.py (upload summaries),
+            vision.py (image descriptions), voice.py (speech to text), store.py (Qdrant search),
             embeddings.py (search by meaning), keywords.py (search by words), db.py (Postgres/SQLite),
             pdfs.py (original PDFs), evals/ (search quality test),
             security.py (sessions, limits, uploads)
