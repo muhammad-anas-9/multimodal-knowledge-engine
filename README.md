@@ -1,8 +1,8 @@
 # Multimodal RAG Assistant
 
 Chat with your documents. Upload PDFs, Office files, text or images; they're
-parsed with LlamaParse, embedded locally with FastEmbed (`bge-small-en-v1.5`),
-stored in Qdrant, and answered by Groq-hosted models with numbered citations.
+parsed with LlamaParse, searched by meaning and by keyword in Qdrant, and
+answered by Groq-hosted models with numbered citations.
 
 **Multimodal:** images, charts and figures (uploaded directly or embedded in
 PDFs) are described by a Groq vision model (`VISION_MODEL`, default
@@ -21,6 +21,13 @@ microphone on HTTPS or `localhost`.
 passage highlighted. Scanned pages have no text to search, so they use the
 positions LlamaParse reports. Other file types show the excerpt as text.
 
+**Search:** every question is searched two ways and the results are merged. One
+search compares meaning, with a multilingual model (`multilingual-e5-small`), so
+a German question can find an English passage. The other matches the words
+themselves, for names, codes and exact numbers. On Qdrant Cloud the model runs on
+Qdrant's side for free, which keeps the API small; anywhere else it runs locally
+(`EMBED_PROVIDER`).
+
 - **Backend:** FastAPI (`backend/`)
 - **Frontend:** Next.js + React + Tailwind (`frontend/`)
 - **Vector DB:** Qdrant (server, Qdrant Cloud, or embedded)
@@ -31,10 +38,10 @@ positions LlamaParse reports. Other file types show the excerpt as text.
 Browser ──▶ POST /api/session        device id + signed token (stored in localStorage)
         ──▶ POST /api/upload         validate, save, return job id (202)
               └─ background job      LlamaParse pages + figures → vision descriptions
-                                     → markdown chunking → embed → Qdrant (payload: device_id, kb_doc_id)
+                                     → markdown chunking → meaning + keyword vectors → Qdrant (payload: device_id, kb_doc_id)
         ──▶ GET  /api/upload/{id}    poll job status
         ──▶ POST /api/chat/stream    (or /api/chat) retrieve top-k chunks for this device only
-                                     → drop chunks under the similarity cutoff
+                                     (by meaning and by keyword, merged)
                                      → one Groq call with numbered excerpts + recent history
                                      → answer streamed as SSE, then sources and token usage
         ──▶ POST /api/transcribe     voice question → text (nothing stored, not sent to chat yet)
@@ -116,6 +123,29 @@ cd backend && ruff check . && pytest -q        # Groq, LlamaParse and embeddings
 cd frontend && npm run typecheck && npm test && npm run build
 ```
 
+### Search quality
+
+```bash
+cd backend && python -m evals.run --misses     # downloads the search model once (about 135 MB)
+```
+
+It asks 35 questions with known answers about eight German and English documents
+(three are real German laws) and checks whether one of the five passages sent to
+the language model contains the answer. No API keys are needed. The "before"
+column is the previous setup: `bge-small-en-v1.5`, meaning only, longer passages.
+
+| Questions | Before | Now |
+|---|---|---|
+| German questions, German documents | 3 of 13 | 11 of 13 |
+| English questions, English documents | 7 of 8 | 8 of 8 |
+| Question and document in different languages | 1 of 7 | 5 of 7 |
+| Names, codes and numbers | 4 of 7 | 7 of 7 |
+| **All** | **15 of 35** | **31 of 35** |
+
+This measures search, not the wording of the final answer. Four more questions
+have no answer in the documents. Search still returns its closest passages for
+those, and the prompt tells the model to say the document doesn't cover it.
+
 CI runs the same checks on every push and pull request
 (`.github/workflows/ci.yml`).
 
@@ -123,8 +153,9 @@ CI runs the same checks on every push and pull request
 
 ```
 backend/    FastAPI app: main.py (routes), rag.py (prompting/retrieval), ingest.py (parsing),
-            vision.py (image descriptions), voice.py (speech to text), store.py (Qdrant), db.py (Postgres/SQLite),
-            pdfs.py (original PDFs),
+            vision.py (image descriptions), voice.py (speech to text), store.py (Qdrant search),
+            embeddings.py (search by meaning), keywords.py (search by words), db.py (Postgres/SQLite),
+            pdfs.py (original PDFs), evals/ (search quality test),
             security.py (sessions, limits, uploads)
 frontend/   Next.js app: app/page.tsx, components/nexus-dashboard.tsx, components/pdf-viewer.tsx, lib/api.ts,
             lib/passage.ts (finding a passage on a page)

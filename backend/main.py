@@ -19,13 +19,10 @@ from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from fastembed import TextEmbedding
-from llama_index.core import Settings, StorageContext, VectorStoreIndex
-from llama_index.core.embeddings import BaseEmbedding
 from llama_index.core.llms import ChatMessage, ChatResponse, MessageRole
 from llama_index.core.schema import Document as LlamaDocument
-from llama_index.vector_stores.qdrant import QdrantVectorStore
-from pydantic import BaseModel, Field, PrivateAttr
+from llama_index.core.schema import MetadataMode, NodeWithScore, TextNode
+from pydantic import BaseModel, Field
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -36,6 +33,7 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 
 # Security settings read the environment, so import them after load_dotenv.
 import db  # noqa: E402
+import embeddings  # noqa: E402
 import ingest  # noqa: E402
 import pdfs  # noqa: E402
 import rag  # noqa: E402
@@ -77,9 +75,8 @@ limiter = Limiter(key_func=ip_rate_key, default_limits=[settings.rate_limit_defa
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
     # Load the embedding model at startup, not at import, and off the event loop.
-    global embed_model
-    embed_model = await run_in_threadpool(LocalFastEmbedEmbedding, model_name=EMBED_MODEL_NAME)
-    Settings.embed_model = embed_model
+    global embedder
+    embedder = await run_in_threadpool(embeddings.load)
     await run_in_threadpool(store.ensure_collection, qdrant_client, qdrant_mode)
     await run_in_threadpool(recover_interrupted_uploads)
     cleanup = asyncio.create_task(_cleanup_loop())
@@ -205,7 +202,6 @@ def _llm_error_to_http(exc: Exception) -> HTTPException:
 
 app_db = db.open_db(settings.device_token_limit)
 qdrant_client, qdrant_mode = store.connect()
-vector_store = QdrantVectorStore(client=qdrant_client, collection_name=store.COLLECTION)
 
 MAX_DOCUMENTS_PER_DEVICE = int(os.getenv("MAX_DOCUMENTS_PER_DEVICE", "10"))
 MAX_ACTIVE_UPLOADS_PER_DEVICE = 2
@@ -214,31 +210,8 @@ CLEANUP_INTERVAL_SECONDS = float(os.getenv("CLEANUP_INTERVAL_MINUTES", "60")) * 
 _background_tasks: set[asyncio.Task] = set()
 
 
-class LocalFastEmbedEmbedding(BaseEmbedding):
-    _model: TextEmbedding = PrivateAttr()
-
-    def __init__(self, model_name: str = "BAAI/bge-small-en-v1.5", **kwargs: Any) -> None:
-        super().__init__(model_name=model_name, **kwargs)
-        # FASTEMBED_CACHE_PATH lets the Docker image ship the model pre-downloaded.
-        self._model = TextEmbedding(model_name=model_name, cache_dir=os.getenv("FASTEMBED_CACHE_PATH") or None)
-
-    def _get_query_embedding(self, query: str) -> List[float]:
-        return next(self._model.query_embed(query)).tolist()
-
-    async def _aget_query_embedding(self, query: str) -> List[float]:
-        return self._get_query_embedding(query)
-
-    def _get_text_embedding(self, text: str) -> List[float]:
-        return next(self._model.passage_embed([text])).tolist()
-
-    def _get_text_embeddings(self, texts: List[str]) -> List[List[float]]:
-        return [vec.tolist() for vec in self._model.passage_embed(texts)]
-
-
-EMBED_MODEL_NAME = os.getenv("EMBED_MODEL", "BAAI/bge-small-en-v1.5")
-# Loaded in lifespan(). Only the embedding model is global (it's read-only);
-# LLMs are created per request.
-embed_model: LocalFastEmbedEmbedding | None = None
+# Set in lifespan(). Read-only, so it's safe to share; LLMs are created per request.
+embedder: embeddings.HostedEmbedder | embeddings.LocalEmbedder | None = None
 
 
 def current_device(device_id: str = Depends(require_device)) -> str:
@@ -308,10 +281,9 @@ class ChatRequest(BaseModel):
     history: List[HistoryItem] = Field(default_factory=list, max_length=40)
 
 
-def _retrieve(device_id: str, query: str):
-    index = VectorStoreIndex.from_vector_store(vector_store=vector_store, embed_model=embed_model)
-    retriever = index.as_retriever(similarity_top_k=rag.candidate_count(), filters=store.llama_filters(device_id))
-    return retriever.retrieve(query)
+def _retrieve(device_id: str, query: str) -> list[NodeWithScore]:
+    hits = store.search(qdrant_client, embedder, device_id, query, max(rag.RAG_CANDIDATES, rag.RAG_TOP_K))
+    return [NodeWithScore(node=TextNode(text=h.text, metadata=h.metadata), score=h.similarity) for h in hits]
 
 
 def _prepare(body: ChatRequest, model_id: str, device_id: str):
@@ -369,15 +341,15 @@ async def health():
 @app.get("/ready")
 @limiter.exempt
 async def ready():
-    """Readiness: the embedding model is loaded and Qdrant answers."""
+    """Readiness: the embedding model is set up and Qdrant answers."""
     try:
         await run_in_threadpool(qdrant_client.collection_exists, store.COLLECTION)
         qdrant_ok = True
     except Exception:
         logger.exception("Qdrant readiness check failed")
         qdrant_ok = False
-    ok = embed_model is not None and qdrant_ok
-    body = {"status": "ready" if ok else "starting", "embedding_model": embed_model is not None, "qdrant": qdrant_ok}
+    ok = embedder is not None and qdrant_ok
+    body = {"status": "ready" if ok else "starting", "embedding_model": embedder is not None, "qdrant": qdrant_ok}
     return JSONResponse(status_code=200 if ok else 503, content=body)
 
 
@@ -554,8 +526,8 @@ def _index_documents(device_id: str, doc_id: str, file_name: str, documents) -> 
         doc.excluded_embed_metadata_keys = list({*doc.excluded_embed_metadata_keys, *private_keys})
         doc.excluded_llm_metadata_keys = list({*doc.excluded_llm_metadata_keys, *private_keys})
     nodes = rag.split_documents(documents)
-    storage_context = StorageContext.from_defaults(vector_store=vector_store)
-    VectorStoreIndex(nodes, storage_context=storage_context, embed_model=embed_model)
+    passages = (store.Passage(n.get_content(), n.get_content(MetadataMode.EMBED), dict(n.metadata)) for n in nodes)
+    store.add_passages(qdrant_client, embedder, passages)
     return len(nodes)
 
 

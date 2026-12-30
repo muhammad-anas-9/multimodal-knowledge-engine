@@ -12,7 +12,8 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 # Bake the embedding model into the image so cold starts don't download it.
-RUN python -c "from fastembed import TextEmbedding; TextEmbedding('BAAI/bge-small-en-v1.5', cache_dir='/opt/fastembed')"
+COPY embeddings.py .
+RUN python -c "import embeddings; embeddings.LocalEmbedder()"
 
 COPY *.py ./
 RUN useradd --create-home --uid 10001 app && mkdir -p /data && chown -R app /data /opt/fastembed
