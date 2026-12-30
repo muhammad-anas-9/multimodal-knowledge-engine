@@ -14,6 +14,7 @@ from typing import Any, List, Literal
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", module="pydantic")
 
+import anyio
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -35,6 +36,7 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 import db  # noqa: E402
 import embeddings  # noqa: E402
 import ingest  # noqa: E402
+import overview  # noqa: E402
 import pdfs  # noqa: E402
 import rag  # noqa: E402
 import smalltalk  # noqa: E402
@@ -399,6 +401,23 @@ async def chat(request: Request, body: ChatRequest, device_id: str = Depends(cur
     return {**result, "tokens_used_total": tokens_total, "token_limit": settings.device_token_limit}
 
 
+class _EventStream(StreamingResponse):
+    """Closes its generator as soon as the client disconnects.
+
+    Otherwise a generator that was waiting to send stays open until garbage
+    collection, and the model keeps writing an answer nobody will read.
+    """
+
+    media_type = "text/event-stream"
+
+    async def stream_response(self, send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
 def _sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -434,7 +453,16 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
         parts: list[str] = []
         reasoning: list[str] = []
         last = None
-        counted = False
+        counted = stopped = False
+        responses = rag.collect_responses()
+
+        def settle() -> None:
+            """The answer ended early: stop the model, then charge for what it wrote."""
+            for response in responses:
+                with contextlib.suppress(Exception):
+                    response.close()
+            app_db.add(device_id, rag.estimate_tokens([m.content or "" for m in messages] + reasoning + parts))
+
         try:
             stream = await run_in_threadpool(rag.get_llm(model_id).stream_chat, messages)
             async for chunk in iterate_in_threadpool(stream):
@@ -461,16 +489,18 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
             logger.exception("Chat stream failed request_id=%s model=%s", request_id, model_id)
             http = _llm_error_to_http(e)
             yield _sse("error", {"detail": http.detail, "status": http.status_code, "request_id": request_id})
+        except (asyncio.CancelledError, GeneratorExit):
+            # The user pressed Stop or closed the page.
+            stopped = True
+            logger.info("Chat stream stopped request_id=%s model=%s", request_id, model_id)
+            raise
         finally:
-            if not counted and parts:
-                # Client disconnected or the stream failed midway: still charge what was generated.
+            if not counted and (stopped or parts or reasoning):
                 # Not awaited, because a disconnect cancels this task.
-                tokens = rag.estimate_tokens([m.content or "" for m in messages] + parts)
-                asyncio.get_running_loop().run_in_executor(None, app_db.add, device_id, tokens)
+                asyncio.get_running_loop().run_in_executor(None, settle)
 
-    return StreamingResponse(
+    return _EventStream(
         events(),
-        media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Request-ID": request_id},
     )
 
@@ -594,6 +624,35 @@ def _missing_images_note(unread: int, extra: int) -> str | None:
     return " ".join(notes) or None
 
 
+async def _add_overview(job_id: str, device_id: str, doc_id: str, sha256: str, documents) -> None:
+    """Give a saved document its summary and suggested questions, if that's possible right now."""
+    try:
+        if not overview.enabled():
+            return
+        # An identical file, such as the sample report, doesn't need a second model call.
+        ready = await run_in_threadpool(app_db.overview_of_same_file, sha256)
+        if not ready:
+            text = "\n\n".join(d.text for d in documents)
+            if len(text) < overview.MIN_CHARS:
+                return
+            if await run_in_threadpool(app_db.used, device_id) >= settings.device_token_limit:
+                return
+            if not overview.spend_allowance(limiter.limiter):
+                logger.info("Overview allowance used up; skipping job=%s", job_id)
+                return
+            await run_in_threadpool(app_db.update_job, job_id, "processing", "Writing a short summary.")
+            written, tokens = await run_in_threadpool(overview.write, overview.excerpt(text))
+            await run_in_threadpool(app_db.add, device_id, tokens)
+            if not written:
+                logger.warning("The model returned no usable overview job=%s", job_id)
+                return
+            ready = written.as_json()
+        await run_in_threadpool(app_db.save_overview, device_id, doc_id, ready)
+    except Exception:
+        # The document is already indexed and usable without one.
+        logger.warning("Could not write an overview job=%s", job_id, exc_info=True)
+
+
 def _discard_document(device_id: str, doc_id: str) -> None:
     store.delete_points(qdrant_client, device_id, doc_id)
     app_db.delete_document(device_id, doc_id)
@@ -655,6 +714,8 @@ async def _process_upload(job_id: str, device_id: str, file_name: str, sha256: s
             await run_in_threadpool(_discard_document, device_id, doc_id)
             existing = await run_in_threadpool(app_db.find_by_hash, device_id, sha256)
             saved_id = existing.doc_id if existing else doc_id
+        else:
+            await _add_overview(job_id, device_id, doc_id, sha256, documents)
         await run_in_threadpool(app_db.update_job, job_id, "done", None, saved_id)
         logger.info(
             "Indexed upload job=%s chunks=%s figures=%s unread=%s vision_tokens=%s",

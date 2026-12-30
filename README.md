@@ -17,6 +17,15 @@ app. The default limits stay inside Groq's Free plan; when they run out, voice
 pauses with a message and typing keeps working. Browsers only allow the
 microphone on HTTPS or `localhost`.
 
+**After an upload:** the chat shows a two-sentence summary and three questions to
+start with, in the document's language. A small model writes them
+(`SUMMARY_MODEL`), at most 40 times a day for the whole app, so most of the free
+allowance stays available for questions. The same file is never summarized twice.
+When the allowance runs out, uploads work as before, without a summary.
+
+**Stop:** a long answer can be stopped while it's being written. The part already
+written stays, the model stops working, and only that part counts as usage.
+
 **Citations:** click a citation to open the PDF page it came from, with the
 passage highlighted. Scanned pages have no text to search, so they use the
 positions LlamaParse reports. Other file types show the excerpt as text.
@@ -39,6 +48,7 @@ Browser ──▶ POST /api/session        device id + signed token (stored in l
         ──▶ POST /api/upload         validate, save, return job id (202)
               └─ background job      LlamaParse pages + figures → vision descriptions
                                      → markdown chunking → meaning + keyword vectors → Qdrant (payload: device_id, kb_doc_id)
+                                     → short summary + suggested questions
         ──▶ GET  /api/upload/{id}    poll job status
         ──▶ POST /api/chat/stream    (or /api/chat) retrieve top-k chunks for this device only
                                      (by meaning and by keyword, merged)
@@ -153,7 +163,7 @@ CI runs the same checks on every push and pull request
 
 ```
 backend/    FastAPI app: main.py (routes), rag.py (prompting/retrieval), ingest.py (parsing),
-            vision.py (image descriptions), voice.py (speech to text), store.py (Qdrant search),
+            vision.py (image descriptions), overview.py (upload summaries), voice.py (speech to text), store.py (Qdrant search),
             embeddings.py (search by meaning), keywords.py (search by words), db.py (Postgres/SQLite),
             pdfs.py (original PDFs), evals/ (search quality test),
             security.py (sessions, limits, uploads)
