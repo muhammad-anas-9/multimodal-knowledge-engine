@@ -27,7 +27,8 @@ logger = logging.getLogger("rag_api.overview")
 SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", "qwen/qwen3.8-27b").strip()
 # For the whole app. The free plan allows 100 requests and 200,000 tokens a day
 # per model, and this model has other work too.
-_APP_LIMITS = parse_many(os.getenv("RATE_LIMIT_SUMMARY_TOTAL", "3/minute;30/day"))
+# There's no limit per minute: write_with_retry waits when Groq asks for it.
+_APP_LIMITS = parse_many(os.getenv("RATE_LIMIT_SUMMARY_TOTAL", "30/day"))
 
 MAX_QUESTIONS = 3
 # Shorter documents are quicker to read than their summary.
