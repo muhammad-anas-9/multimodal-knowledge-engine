@@ -11,7 +11,7 @@ import logging
 import math
 import os
 import time
-from typing import Any, Callable, Optional, TypeVar
+from typing import Any, Callable, Optional, Sequence, TypeVar
 
 import openai
 
@@ -55,9 +55,9 @@ class AllModelsBusy(Exception):
         return f"All models are busy right now. Please try again in about {wait}."
 
 
-def _options(model_id: str) -> list[str]:
+def _options(model_id: str, fallbacks: Sequence[str]) -> list[str]:
     """The chosen model, then the fallbacks this server allows."""
-    allowed = [m for m in FALLBACK_MODELS if m in settings.allowed_models]
+    allowed = [m for m in fallbacks if m in settings.allowed_models]
     return list(dict.fromkeys([model_id, *allowed]))
 
 
@@ -65,9 +65,9 @@ def _wait(model_id: str) -> float:
     return max(0.0, _resume_at.get(model_id, 0.0) - time.monotonic())
 
 
-def candidates(model_id: str) -> list[str]:
+def candidates(model_id: str, fallbacks: Sequence[str] = FALLBACK_MODELS) -> list[str]:
     """Models to try for this question, in order. Empty when all of them are busy."""
-    return [m for m in _options(model_id) if not _wait(m)]
+    return [m for m in _options(model_id, fallbacks) if not _wait(m)]
 
 
 def _retry_after(exc: Any) -> float:
@@ -102,25 +102,25 @@ def should_switch(model_id: str, exc: Exception) -> bool:
     return switch
 
 
-def give_up(model_id: str, last_error: Optional[Exception]) -> Exception:
+def give_up(model_id: str, last_error: Optional[Exception], fallbacks: Sequence[str] = FALLBACK_MODELS) -> Exception:
     """The error to raise once no candidate is left."""
-    waits = [_wait(m) for m in _options(model_id)]
+    waits = [_wait(m) for m in _options(model_id, fallbacks)]
     if last_error is None or all(waits):
         return AllModelsBusy(min(waits))
     return last_error
 
 
-def call(model_id: str, ask: Callable[[str], T]) -> tuple[T, str]:
+def call(model_id: str, ask: Callable[[str], T], fallbacks: Sequence[str] = FALLBACK_MODELS) -> tuple[T, str]:
     """Run ``ask(model)`` with the chosen model, or the first other one that works.
 
     Returns the result and the model that produced it. Blocking.
     """
     error: Optional[Exception] = None
-    for candidate in candidates(model_id):
+    for candidate in candidates(model_id, fallbacks):
         try:
             return ask(candidate), candidate
         except Exception as e:
             if not should_switch(candidate, e):
                 raise
             error = e
-    raise give_up(model_id, error) from error
+    raise give_up(model_id, error, fallbacks) from error

@@ -4,6 +4,8 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import httpx
+import openai
 import pytest
 
 import fallback
@@ -172,9 +174,18 @@ def test_no_switch_once_text_is_on_screen(client, session, groq):
 
 
 def test_timeout_only_affects_later_questions():
-    import httpx
-    import openai
-
     error = openai.APITimeoutError(request=httpx.Request("POST", "http://groq"))
     assert not fallback.should_switch(BIG, error)
     assert fallback.candidates(BIG) == [SMALL, QWEN]
+
+
+def test_a_caller_can_limit_the_fallbacks():
+    def ask(model):
+        if model != QWEN:
+            raise openai.APIConnectionError(request=httpx.Request("POST", "http://groq"))
+        return "ok"
+
+    assert fallback.call(BIG, ask, fallbacks=(BIG, QWEN)) == ("ok", QWEN)
+    assert fallback.candidates(SMALL, fallbacks=(BIG, QWEN)) == [SMALL, BIG, QWEN]
+    with pytest.raises(openai.APIConnectionError):
+        fallback.call(BIG, ask, fallbacks=(BIG,))
