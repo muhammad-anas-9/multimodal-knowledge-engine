@@ -41,6 +41,8 @@ export interface ChatResponse {
   text: string;
   thought_process?: string | null;
   sources?: Source[];
+  /** The model that wrote the answer. Null for fixed replies, missing on older servers. */
+  model_id?: string | null;
   comparison?: Comparison;
   tokens_used_this_turn: number;
   tokens_used_total?: number;

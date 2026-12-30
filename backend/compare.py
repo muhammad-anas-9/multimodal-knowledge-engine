@@ -35,6 +35,9 @@ import store
 MAX_CHARS = int(os.getenv("COMPARE_MAX_CHARS", "10000"))
 # Models that can read only 4,096 tokens in total.
 _SMALL_MODELS = {"allam-2-7b": 4_000}
+# Models that may take over a comparison when the chosen one is busy. GPT-OSS 20B is
+# left out: it garbled an amount in testing, and here every figure matters.
+FALLBACK_MODELS = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b")
 MAX_PASSAGES_PER_DOCUMENT = 600
 _MAX_PAIRED = 200  # changed passages per document that are matched by meaning
 _HITS_PER_DOCUMENT = 5

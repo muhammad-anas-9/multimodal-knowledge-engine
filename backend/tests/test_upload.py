@@ -180,11 +180,10 @@ def test_pdf_figures_are_described_indexed_and_shown_as_sources(client, session,
         "openai/gpt-oss-20b",
         session["X-Device-Id"],
     )
-    messages, sources, _ = prepared
-    figure_sources = [s for s in sources if s.figure_id]
+    figure_sources = [s for s in prepared.sources if s.figure_id]
     assert figure_sources and figure_sources[0].image.startswith("data:image/jpeg;base64,")
     assert figure_sources[0].as_dict()["kind"] == "figure"
-    assert "image in report.pdf, page 1" in messages[-1].content
+    assert "image in report.pdf, page 1" in prepared.messages_for("openai/gpt-oss-20b")[-1].content
 
 
 def test_image_upload_is_described(client, session, monkeypatch):

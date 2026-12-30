@@ -12,6 +12,7 @@ import {
 } from 'react'
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Brain,
   ChevronDown,
   ChevronUp,
@@ -59,6 +60,8 @@ interface Message {
   content: string
   thoughtProcess?: string
   sources?: Source[]
+  /** Set when another model answered because the chosen one could not. */
+  modelSwitch?: { from: string; to: string }
   comparison?: Comparison
   pending?: boolean
   /** The user stopped this answer before it was finished. */
@@ -81,6 +84,9 @@ const MODEL_LABELS: Record<string, { label: string; dot: string }> = {
   'openai/gpt-oss-20b': { label: 'GPT-OSS 20B (Fast)', dot: 'bg-blue-500' },
   'allam-2-7b': { label: 'ALLaM 2 7B', dot: 'bg-violet-500' },
 }
+
+/** Model name without the hint in brackets, for use in a sentence. */
+const modelName = (id: string) => (MODEL_LABELS[id]?.label ?? id).replace(/ \(.*\)$/, '')
 
 const SAMPLE_PROMPTS = [
   'Summarize the Harbor & Bean 2026 annual report',
@@ -625,6 +631,10 @@ export function ChatArea({
         content: response.text,
         thoughtProcess: response.thought_process ?? undefined,
         sources: response.sources ?? [],
+        modelSwitch:
+          response.model_id && response.model_id !== selectedModel
+            ? { from: selectedModel, to: response.model_id }
+            : undefined,
         comparison: response.comparison,
         pending: false,
       }))
@@ -893,6 +903,12 @@ function AssistantMessage({ message, onOpenCitation }: { message: Message; onOpe
           </CitedMarkdown>
           {message.pending && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-primary align-middle" />}
         </div>
+      )}
+      {message.modelSwitch && (
+        <p className="flex items-start gap-2 px-2 text-xs text-muted-foreground">
+          <ArrowLeftRight className="mt-px size-3.5 shrink-0" aria-hidden="true" />
+          {modelName(message.modelSwitch.from)} wasn&apos;t available, so {modelName(message.modelSwitch.to)} answered.
+        </p>
       )}
       {message.comparison?.note && (
         <p className="flex items-start gap-2 text-xs leading-relaxed text-amber-400">

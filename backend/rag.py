@@ -323,8 +323,9 @@ def get_llm(model_id: str):
     from llama_index.llms.groq import Groq
     from openai import DefaultHttpxClient
 
+    # No retries here: a retry waits for the busy model, while fallback.py asks another one at once.
     client = DefaultHttpxClient(timeout=LLM_TIMEOUT_SECONDS, event_hooks={"response": [_collect]})
-    return Groq(model=model_id, timeout=LLM_TIMEOUT_SECONDS, max_retries=1, http_client=client)
+    return Groq(model=model_id, timeout=LLM_TIMEOUT_SECONDS, max_retries=0, http_client=client)
 
 
 # ---------------------------------------------------------------------------
