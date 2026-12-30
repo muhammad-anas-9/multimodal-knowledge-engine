@@ -61,6 +61,7 @@ def test_rag_with_empty_kb_skips_llm(client, session, monkeypatch):
 
 
 def test_irrelevant_question_short_circuits(client, session, app_module, monkeypatch):
+    monkeypatch.setattr(rag, "RAG_SIMILARITY_CUTOFF", 0.35)  # off by default
     llm = FakeLLM()
     _install_llm(monkeypatch, llm)
     _index(app_module, session, ["The capital of France is Paris."])

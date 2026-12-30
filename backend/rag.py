@@ -35,19 +35,22 @@ def _int_env(name: str, default: int) -> int:
 
 
 RAG_TOP_K = _int_env("RAG_TOP_K", 5)
-# With a reranker, fetch more candidates and keep the best RAG_TOP_K after reranking.
+# How many passages each half of the search (meaning, keywords) returns before
+# they're merged and the best RAG_TOP_K are kept.
 RAG_CANDIDATES = _int_env("RAG_CANDIDATES", 20)
 # Optional cross-encoder, e.g. "Xenova/ms-marco-MiniLM-L-6-v2" or "BAAI/bge-reranker-base".
 # Empty disables reranking.
 RERANK_MODEL = os.getenv("RERANK_MODEL", "").strip()
-CHUNK_SIZE = _int_env("CHUNK_SIZE", 800)
-CHUNK_OVERLAP = _int_env("CHUNK_OVERLAP", 80)
-# Cosine similarity cutoff for bge-small. Chunks below it are treated as noise.
-RAG_SIMILARITY_CUTOFF = _float_env("RAG_SIMILARITY_CUTOFF", 0.35)
+# The embedding model reads at most 512 tokens; the rest of a longer chunk would be unsearchable.
+CHUNK_SIZE = _int_env("CHUNK_SIZE", 400)
+CHUNK_OVERLAP = _int_env("CHUNK_OVERLAP", 40)
+# Off by default: this model scores unrelated text almost as high as related text
+# (about 0.8 for both in evals/), so a cutoff would drop good passages too.
+RAG_SIMILARITY_CUTOFF = _float_env("RAG_SIMILARITY_CUTOFF", 0.0)
 HISTORY_MAX_TURNS = _int_env("HISTORY_MAX_TURNS", 6)
 HISTORY_MAX_CHARS = _int_env("HISTORY_MAX_CHARS", 6_000)
 SOURCE_PREVIEW_CHARS = 400
-# Text the PDF viewer looks for when a citation is opened. Chunks are about 3,200 characters.
+# Text the PDF viewer looks for when a citation is opened. Chunks are about 1,600 characters.
 SOURCE_PASSAGE_CHARS = 6_000
 LLM_TIMEOUT_SECONDS = _float_env("LLM_TIMEOUT_SECONDS", 60.0)
 
@@ -133,7 +136,7 @@ def trim_history(history: Sequence[Turn]) -> list[Turn]:
 
 
 def retrieval_query(message: str, history: Sequence[Turn]) -> str:
-    """Query text for the vector search.
+    """Query text for the search.
 
     Follow-ups like "explain point 2" carry little meaning on their own, so the
     previous user question is added to give the embedding some context. This
@@ -178,12 +181,12 @@ def get_reranker():
     return TextCrossEncoder(model_name=RERANK_MODEL, cache_dir=os.getenv("FASTEMBED_CACHE_PATH") or None)
 
 
-def candidate_count() -> int:
-    return max(RAG_CANDIDATES, RAG_TOP_K) if RERANK_MODEL else RAG_TOP_K
+def select_nodes(nodes: Sequence[Any], query: str, cutoff: Optional[float] = None) -> list[Any]:
+    """Drop chunks below the similarity cutoff, rerank if enabled, keep the top RAG_TOP_K.
 
-
-def select_nodes(nodes: Sequence[Any], query: str, cutoff: float = RAG_SIMILARITY_CUTOFF) -> list[Any]:
-    """Drop chunks below the similarity cutoff, rerank if enabled, keep the top RAG_TOP_K."""
+    Chunks without a score were found by keyword only, so the cutoff doesn't apply to them.
+    """
+    cutoff = RAG_SIMILARITY_CUTOFF if cutoff is None else cutoff
     kept = [n for n in nodes if getattr(n, "score", None) is None or n.score >= cutoff]
     reranker = get_reranker()
     if reranker is not None and len(kept) > 1:
@@ -238,14 +241,12 @@ def _page_of(metadata: dict[str, Any]) -> Optional[int]:
     return None
 
 
-def build_context(nodes: Iterable[Any], cutoff: float = RAG_SIMILARITY_CUTOFF) -> RetrievedContext:
+def build_context(nodes: Iterable[Any]) -> RetrievedContext:
     """Turn retrieved NodeWithScore objects into a numbered prompt block and sources."""
     blocks: list[str] = []
     sources: list[Source] = []
     for node_with_score in nodes:
         score = getattr(node_with_score, "score", None)
-        if score is not None and score < cutoff:
-            continue
         node = getattr(node_with_score, "node", node_with_score)
         text = node.get_content().strip()
         if not text:

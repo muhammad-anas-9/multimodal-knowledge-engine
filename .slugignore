@@ -1,6 +1,7 @@
 frontend/
 legacy/
 backend/tests/
+backend/evals/
 .github/
 docker-compose.yml
 __pycache__/

@@ -40,12 +40,9 @@ class FakeTextEmbedding:
     def __init__(self, model_name: str = "", **_):
         self.model_name = model_name
 
-    def query_embed(self, query):
-        queries = [query] if isinstance(query, str) else list(query)
-        return (_vec(q) for q in queries)
-
-    def passage_embed(self, texts):
-        return (_vec(t) for t in texts)
+    @staticmethod
+    def list_supported_models():
+        return [{"model": "Xenova/multilingual-e5-small"}]
 
     def embed(self, texts, **_):
         return (_vec(t) for t in texts)
@@ -53,7 +50,15 @@ class FakeTextEmbedding:
 
 fake_fastembed = types.ModuleType("fastembed")
 fake_fastembed.TextEmbedding = FakeTextEmbedding
-sys.modules["fastembed"] = fake_fastembed
+fake_descriptions = types.ModuleType("fastembed.common.model_description")
+fake_descriptions.ModelSource = fake_descriptions.PoolingType = object
+sys.modules.update(
+    {
+        "fastembed": fake_fastembed,
+        "fastembed.common": types.ModuleType("fastembed.common"),
+        "fastembed.common.model_description": fake_descriptions,
+    }
+)
 
 
 @pytest.fixture()
