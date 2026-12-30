@@ -716,7 +716,7 @@ async def _add_overview(job_id: str, device_id: str, doc_id: str, sha256: str, d
             return
         # An identical file, such as the sample report, doesn't need a second model call.
         ready = await run_in_threadpool(app_db.overview_of_same_file, sha256)
-        if not ready:
+        if not overview.is_current(ready):
             text = "\n\n".join(d.text for d in documents)
             if len(text) < overview.MIN_CHARS:
                 return
@@ -726,7 +726,7 @@ async def _add_overview(job_id: str, device_id: str, doc_id: str, sha256: str, d
                 logger.info("Overview allowance used up; skipping job=%s", job_id)
                 return
             await run_in_threadpool(app_db.update_job, job_id, "processing", "Writing a short summary.")
-            written, tokens = await run_in_threadpool(overview.write, overview.excerpt(text))
+            written, tokens = await overview.write_with_retry(overview.excerpt(text))
             await run_in_threadpool(app_db.add, device_id, tokens)
             if not written:
                 logger.warning("The model returned no usable overview job=%s", job_id)

@@ -19,7 +19,7 @@ microphone on HTTPS or `localhost`.
 
 **After an upload:** the chat shows a two-sentence summary and three questions to
 start with, in the document's language. A small model writes them
-(`SUMMARY_MODEL`), at most 40 times a day for the whole app, so most of the free
+(`SUMMARY_MODEL`), at most 30 times a day for the whole app, so most of the free
 allowance stays available for questions. The same file is never summarized twice.
 When the allowance runs out, uploads work as before, without a summary.
 
