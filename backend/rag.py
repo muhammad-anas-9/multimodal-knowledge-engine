@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Iterable, Optional, Sequence
@@ -296,11 +297,34 @@ def build_messages(
 # ---------------------------------------------------------------------------
 
 
+# Groq's HTTP responses for the current chat request, when it asked to collect them.
+_responses: ContextVar[Optional[list[Any]]] = ContextVar("responses", default=None)
+
+
+def collect_responses() -> list[Any]:
+    """Collect this request's open responses, so that stopping an answer can close them.
+
+    Closing LlamaIndex's generator isn't enough: its wrappers keep the connection
+    open, and the model goes on writing until the answer is complete.
+    """
+    responses: list[Any] = []
+    _responses.set(responses)
+    return responses
+
+
+def _collect(response: Any) -> None:
+    responses = _responses.get()
+    if responses is not None:
+        responses.append(response)
+
+
 @lru_cache(maxsize=16)
 def get_llm(model_id: str):
     from llama_index.llms.groq import Groq
+    from openai import DefaultHttpxClient
 
-    return Groq(model=model_id, timeout=LLM_TIMEOUT_SECONDS, max_retries=1)
+    client = DefaultHttpxClient(timeout=LLM_TIMEOUT_SECONDS, event_hooks={"response": [_collect]})
+    return Groq(model=model_id, timeout=LLM_TIMEOUT_SECONDS, max_retries=1, http_client=client)
 
 
 # ---------------------------------------------------------------------------
