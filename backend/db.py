@@ -11,6 +11,7 @@ Queries are written once, in SQL that both databases accept.
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 import os
 import sqlite3
@@ -94,6 +95,12 @@ CREATE TABLE IF NOT EXISTS document_notes (
     note       TEXT NOT NULL,          -- shown to the user, e.g. about images that couldn't be read
     PRIMARY KEY (device_id, doc_id)
 );
+CREATE TABLE IF NOT EXISTS document_overviews (
+    device_id  TEXT NOT NULL,
+    doc_id     TEXT NOT NULL,
+    overview   TEXT NOT NULL,          -- JSON, see overview.Overview
+    PRIMARY KEY (device_id, doc_id)
+);
 """
 
 
@@ -104,20 +111,25 @@ class Document:
     chunks: int
     created_at: float
     note: Optional[str] = None
+    overview: Optional[str] = None  # JSON
 
     def as_dict(self) -> dict[str, Any]:
+        overview = json.loads(self.overview) if self.overview else {}
         return {
             "doc_id": self.doc_id,
             "file_name": self.file_name,
             "chunks": self.chunks,
             "created_at": self.created_at,
             "note": self.note,
+            "summary": overview.get("summary"),
+            "questions": overview.get("questions", []),
         }
 
 
 _SELECT_DOCUMENT = (
-    "SELECT d.doc_id, d.file_name, d.chunks, d.created_at, n.note FROM documents d "
+    "SELECT d.doc_id, d.file_name, d.chunks, d.created_at, n.note, o.overview FROM documents d "
     "LEFT JOIN document_notes n ON n.device_id = d.device_id AND n.doc_id = d.doc_id "
+    "LEFT JOIN document_overviews o ON o.device_id = d.device_id AND o.doc_id = d.doc_id "
 )
 
 
@@ -283,6 +295,18 @@ class AppDB:
     def save_note(self, device_id: str, doc_id: str, note: str) -> None:
         self._exec("INSERT INTO document_notes (device_id, doc_id, note) VALUES (?, ?, ?)", (device_id, doc_id, note))
 
+    def save_overview(self, device_id: str, doc_id: str, overview: str) -> None:
+        self._exec("INSERT INTO document_overviews (device_id, doc_id, overview) VALUES (?, ?, ?)", (device_id, doc_id, overview))
+
+    def overview_of_same_file(self, sha256: str) -> Optional[str]:
+        """An overview already written for an identical file, on any device."""
+        rows = self._all(
+            "SELECT o.overview FROM document_overviews o "
+            "JOIN documents d ON d.device_id = o.device_id AND d.doc_id = o.doc_id WHERE d.sha256 = ? LIMIT 1",
+            (sha256,),
+        )
+        return rows[0]["overview"] if rows else None
+
     def list_documents(self, device_id: str) -> list[Document]:
         rows = self._all(
             _SELECT_DOCUMENT + "WHERE d.device_id = ? ORDER BY d.created_at",
@@ -303,10 +327,11 @@ class AppDB:
         self.delete_pdf(device_id, doc_id)
         self._exec("DELETE FROM pdf_regions WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
         self._exec("DELETE FROM document_notes WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
+        self._exec("DELETE FROM document_overviews WHERE device_id = ? AND doc_id = ?", (device_id, doc_id))
 
     def delete_documents(self, device_id: str) -> None:
         self._exec("DELETE FROM documents WHERE device_id = ?", (device_id,))
-        for table in ("figures", "pdfs", "pdf_parts", "pdf_regions", "document_notes"):
+        for table in ("figures", "pdfs", "pdf_parts", "pdf_regions", "document_notes", "document_overviews"):
             self._exec(f"DELETE FROM {table} WHERE device_id = ?", (device_id,))
 
     # -- original PDFs -----------------------------------------------------
@@ -350,7 +375,7 @@ class AppDB:
 
     def prune_orphan_pdfs(self) -> None:
         """Remove files whose document is gone, e.g. cleared while it was still being indexed."""
-        for table in ("pdfs", "pdf_parts", "pdf_regions", "document_notes"):
+        for table in ("pdfs", "pdf_parts", "pdf_regions", "document_notes", "document_overviews"):
             self._exec(
                 f"DELETE FROM {table} WHERE NOT EXISTS (SELECT 1 FROM documents d "
                 f"WHERE d.device_id = {table}.device_id AND d.doc_id = {table}.doc_id) "

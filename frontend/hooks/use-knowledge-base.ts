@@ -24,6 +24,9 @@ const errorMessage = (error: unknown, fallback: string) => (error instanceof Err
 /** Documents, uploads and clearing for this device, shared by the sidebar and the chat's empty state. */
 export function useKnowledgeBase(deviceId: string, onCleared: () => void) {
   const [documents, setDocuments] = useState<IndexedDocument[]>([])
+  const [documentsLoaded, setDocumentsLoaded] = useState(false)
+  // The last document added in this visit, so the chat can introduce it.
+  const [addedDocument, setAddedDocument] = useState<IndexedDocument | null>(null)
   const [uploading, setUploading] = useState(false)
   const [uploadStatus, setUploadStatus] = useState<UploadJob['status'] | null>(null)
   const [uploadDetail, setUploadDetail] = useState<string | null>(null)
@@ -35,7 +38,10 @@ export function useKnowledgeBase(deviceId: string, onCleared: () => void) {
   useEffect(() => {
     if (!deviceId) return
     listDocuments()
-      .then(setDocuments)
+      .then((loaded) => {
+        setDocuments(loaded)
+        setDocumentsLoaded(true)
+      })
       .catch((error) => console.error('Could not load documents:', error))
   }, [deviceId])
 
@@ -59,9 +65,14 @@ export function useKnowledgeBase(deviceId: string, onCleared: () => void) {
             duration: 10_000,
           })
         } else {
-          toast.success(`${result.document.file_name} is indexed and ready.`)
+          toast.success(`${result.document.file_name} is indexed and ready.`, {
+            description: result.document.summary ? 'The chat has a summary and questions to start with.' : undefined,
+          })
         }
+        setDocuments((prev) => [...prev.filter((d) => d.doc_id !== result.document.doc_id), result.document])
+        if (result.status === 'done') setAddedDocument(result.document)
         setDocuments(await listDocuments())
+        setDocumentsLoaded(true)
       } catch (error) {
         const message = errorMessage(error, 'Upload failed. Please try again.')
         setUploadError(message)
@@ -110,6 +121,7 @@ export function useKnowledgeBase(deviceId: string, onCleared: () => void) {
       closePdf()
       localStorage.removeItem('chat_history')
       setDocuments([])
+      setAddedDocument(null)
       onCleared()
       toast.success('Knowledge base cleared.')
     } catch (error) {
@@ -121,6 +133,8 @@ export function useKnowledgeBase(deviceId: string, onCleared: () => void) {
 
   return {
     documents,
+    documentsLoaded,
+    addedDocument,
     uploading,
     uploadStatus,
     uploadDetail,
