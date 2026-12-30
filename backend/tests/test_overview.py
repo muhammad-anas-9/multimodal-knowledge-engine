@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
-from test_upload import FakeParser, FakeResult, _upload, _wait, page
+from test_upload import FakeParser, FakeResult, _rate_limited, _upload, _wait, page
 
 import ingest
 import overview
@@ -25,7 +25,10 @@ def model(app_module, monkeypatch):
     def create(**kwargs):
         calls.append(kwargs["messages"][-1]["content"])
         content = json.dumps(
-            {"summary": "Sales report of Harbor Bean.", "questions": ["How many bags were sold?"] * 2 + ["Where?"]}
+            {
+                "summary": "Sales report of Harbor Bean.",
+                "questions": ["How many bags were sold?"] * 2 + ["Rent?", "Rent: it is 845 euros.", "Where is the new shop?"],
+            }
         )
         message = SimpleNamespace(content=content)
         return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=SimpleNamespace(total_tokens=900))
@@ -48,7 +51,7 @@ def _upload_new(client, session, name):
 def test_upload_gets_a_summary_and_questions(client, session, model):
     doc = _upload_new(client, session, b"overview-1")
     assert doc["summary"] == "Sales report of Harbor Bean."
-    assert doc["questions"] == ["How many bags were sold?", "Where?"]
+    assert doc["questions"] == ["How many bags were sold?", "Where is the new shop?"]
     assert client.get("/api/documents", headers=session).json()["documents"][0]["summary"] == doc["summary"]
     assert client.get("/api/usage", headers=session).json()["tokens_used"] == 900
 
@@ -61,6 +64,15 @@ def test_same_file_on_another_device_reuses_the_overview(client, session, model)
     assert len(model.calls) == 1
     # File names can differ between devices, so they must never reach the shared text.
     assert "report.pdf" not in model.calls[0]
+
+
+def test_overview_by_an_earlier_model_is_not_reused(client, session, model, monkeypatch):
+    _upload_new(client, session, b"overview-model")
+    monkeypatch.setattr(overview, "SUMMARY_MODEL", "another-model")
+    other = client.post("/api/session").json()
+    other = {"X-Device-Id": other["device_id"], "X-Device-Token": other["device_token"]}
+    assert _upload_new(client, other, b"overview-model")["summary"]
+    assert len(model.calls) == 2
 
 
 def test_upload_succeeds_without_an_overview(client, session, model, monkeypatch):
@@ -77,6 +89,28 @@ def test_upload_succeeds_without_an_overview(client, session, model, monkeypatch
     monkeypatch.setattr(overview, "SUMMARY_MODEL", "")
     assert _upload_new(client, session, b"overview-5")["summary"] is None
     assert model.calls == []
+
+
+@pytest.mark.parametrize("retry_after,expected", [("0", "Sales report of Harbor Bean."), ("3600", None)])
+def test_a_short_wait_is_retried_and_a_long_one_is_not(client, session, model, monkeypatch, retry_after, expected):
+    attempts = []
+
+    def busy_once(**kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise _rate_limited(retry_after)
+        return model.create(**kwargs)
+
+    monkeypatch.setattr(model.chat.completions, "create", busy_once)
+    assert _upload_new(client, session, b"overview-busy-" + retry_after.encode())["summary"] == expected
+    assert len(attempts) == (2 if expected else 1)
+
+
+def test_unusable_answer_is_tried_once_more(client, session, model, monkeypatch):
+    results = iter([overview.Overview("Bad.", []), overview.Overview("A report.", ["What is this about?"])])
+    monkeypatch.setattr(overview, "write", lambda _: (next(results), 100))
+    assert _upload_new(client, session, b"overview-unusable")["summary"] == "A report."
+    assert client.get("/api/usage", headers=session).json()["tokens_used"] == 200
 
 
 def test_removing_a_document_removes_its_overview(client, session, model, app_module):
@@ -102,6 +136,11 @@ def test_excerpt_covers_a_long_document():
 @pytest.mark.parametrize("content", ["", "not json", "[]", '{"summary": " "}', '{"summary": 3, "questions": []}'])
 def test_unusable_model_output_is_ignored(content):
     assert overview.parse(content) is None
+
+
+def test_answer_is_found_inside_thinking_and_code_fences():
+    answer = '<think>{maybe}</think>\n```json\n{"summary": "A lease.", "questions": ["How high is the rent?"]}\n```'
+    assert overview.parse(answer) == overview.Overview("A lease.", ["How high is the rent?"])
 
 
 def test_stopping_an_answer_stops_the_model_and_charges_what_it_wrote(client, session, app_module, monkeypatch, request):

@@ -299,10 +299,11 @@ class AppDB:
         self._exec("INSERT INTO document_overviews (device_id, doc_id, overview) VALUES (?, ?, ?)", (device_id, doc_id, overview))
 
     def overview_of_same_file(self, sha256: str) -> Optional[str]:
-        """An overview already written for an identical file, on any device."""
+        """The latest overview written for an identical file, on any device."""
         rows = self._all(
             "SELECT o.overview FROM document_overviews o "
-            "JOIN documents d ON d.device_id = o.device_id AND d.doc_id = o.doc_id WHERE d.sha256 = ? LIMIT 1",
+            "JOIN documents d ON d.device_id = o.device_id AND d.doc_id = o.doc_id WHERE d.sha256 = ? "
+            "ORDER BY d.created_at DESC LIMIT 1",
             (sha256,),
         )
         return rows[0]["overview"] if rows else None
