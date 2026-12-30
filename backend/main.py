@@ -34,6 +34,7 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 # Security settings read the environment, so import them after load_dotenv.
 import db  # noqa: E402
 import embeddings  # noqa: E402
+import fallback  # noqa: E402
 import ingest  # noqa: E402
 import pdfs  # noqa: E402
 import rag  # noqa: E402
@@ -181,6 +182,8 @@ _UPSTREAM = "The language model service had a problem. Please try again."
 
 def _llm_error_to_http(exc: Exception) -> HTTPException:
     """Map LLM provider errors to safe client messages. Details stay in logs."""
+    if isinstance(exc, fallback.AllModelsBusy):
+        return HTTPException(status_code=429, detail=exc.message, headers={"Retry-After": str(exc.retry_after)})
     message = str(exc).lower()
     if openai is not None:
         if isinstance(exc, openai.RateLimitError):
@@ -287,7 +290,10 @@ def _retrieve(device_id: str, query: str) -> list[NodeWithScore]:
 
 
 def _prepare(body: ChatRequest, model_id: str, device_id: str):
-    """Retrieval and prompt building. Returns a canned answer dict, or (messages, sources)."""
+    """Retrieval and prompt building. Returns a canned answer dict, or (messages_for, sources).
+
+    ``messages_for(model)`` builds the prompt, which names the model that answers.
+    """
     has_documents = body.use_rag and app_db.has_documents(device_id)
     small_talk = smalltalk.reply(body.message, model_id, body.use_rag, has_documents)
     if small_talk:
@@ -308,8 +314,10 @@ def _prepare(body: ChatRequest, model_id: str, device_id: str):
             return _canned(rag.NOT_FOUND_MESSAGE)
         logger.info("Retrieved %s chunks, scores=%s", len(context.sources), [s.score for s in context.sources])
 
-    messages = rag.build_messages(rag.build_system_prompt(model_id, body.use_rag), history, body.message, context)
-    return messages, (context.sources if context else [])
+    def messages_for(model: str) -> list[ChatMessage]:
+        return rag.build_messages(rag.build_system_prompt(model, body.use_rag), history, body.message, context)
+
+    return messages_for, (context.sources if context else [])
 
 
 def _answer(body: ChatRequest, model_id: str, device_id: str) -> dict:
@@ -317,13 +325,13 @@ def _answer(body: ChatRequest, model_id: str, device_id: str) -> dict:
     prepared = _prepare(body, model_id, device_id)
     if isinstance(prepared, dict):
         return prepared
-    messages, sources = prepared
-    response = rag.get_llm(model_id).chat(messages)
-    return rag.finalize(response, messages, sources).as_dict()
+    messages_for, sources = prepared
+    response, answered_by = fallback.call(model_id, lambda m: rag.get_llm(m).chat(messages_for(m)))
+    return {**rag.finalize(response, messages_for(answered_by), sources).as_dict(), "model_id": answered_by}
 
 
 def _canned(text: str) -> dict:
-    return {"text": text, "thought_process": None, "tokens_used_this_turn": 0, "sources": []}
+    return {"text": text, "thought_process": None, "tokens_used_this_turn": 0, "sources": [], "model_id": None}
 
 
 def _top_score(nodes) -> float | None:
@@ -395,7 +403,13 @@ async def chat(request: Request, body: ChatRequest, device_id: str = Depends(cur
 
     tokens_used = result["tokens_used_this_turn"]
     tokens_total = await run_in_threadpool(app_db.add, device_id, tokens_used)
-    logger.info("Chat ok request_id=%s model=%s tokens=%s", _request_id(request), model_id, tokens_used)
+    logger.info(
+        "Chat ok request_id=%s model=%s answered_by=%s tokens=%s",
+        _request_id(request),
+        model_id,
+        result["model_id"],
+        tokens_used,
+    )
     return {**result, "tokens_used_total": tokens_total, "token_limit": settings.device_token_limit}
 
 
@@ -411,6 +425,8 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
 
     Events: ``sources`` (list), ``thought`` / ``delta`` ({"text"}), then ``done``
     (the full answer, like /api/chat) or ``error`` ({"detail", "status"}).
+    ``model_id`` in the answer is the model that wrote it, which differs from the
+    requested one when that was busy.
     """
     model_id = validate_model(body.model_id)
     await run_in_threadpool(app_db.ensure_available, device_id)
@@ -429,23 +445,36 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
             yield _sse("done", {**prepared, **totals})
             return
 
-        messages, sources = prepared
+        messages_for, sources = prepared
+        messages: list[ChatMessage] = []
         yield _sse("sources", [s.as_dict() for s in sources])
         parts: list[str] = []
         reasoning: list[str] = []
         last = None
         counted = False
         try:
-            stream = await run_in_threadpool(rag.get_llm(model_id).stream_chat, messages)
-            async for chunk in iterate_in_threadpool(stream):
-                last = chunk
-                thought = rag.reasoning_delta(chunk.raw)
-                if thought:
-                    reasoning.append(thought)
-                    yield _sse("thought", {"text": thought})
-                if chunk.delta:
-                    parts.append(chunk.delta)
-                    yield _sse("delta", {"text": chunk.delta})
+            failure = None
+            for answered_by in fallback.candidates(model_id):
+                messages = messages_for(answered_by)
+                try:
+                    stream = await run_in_threadpool(rag.get_llm(answered_by).stream_chat, messages)
+                    async for chunk in iterate_in_threadpool(stream):
+                        last = chunk
+                        thought = rag.reasoning_delta(chunk.raw)
+                        if thought:
+                            reasoning.append(thought)
+                            yield _sse("thought", {"text": thought})
+                        if chunk.delta:
+                            parts.append(chunk.delta)
+                            yield _sse("delta", {"text": chunk.delta})
+                    break
+                except Exception as e:
+                    # Once text is on screen, another model can't take over mid-answer.
+                    if not fallback.should_switch(answered_by, e) or parts or reasoning:
+                        raise
+                    failure = e
+            else:
+                raise fallback.give_up(model_id, failure) from failure
 
             final = ChatResponse(
                 message=ChatMessage(role=MessageRole.ASSISTANT, content="".join(parts)),
@@ -455,8 +484,15 @@ async def chat_stream(request: Request, body: ChatRequest, device_id: str = Depe
             answer = rag.finalize(final, messages, sources, "".join(reasoning))
             total = await run_in_threadpool(app_db.add, device_id, answer.tokens_used)
             counted = True
-            logger.info("Chat stream ok request_id=%s model=%s tokens=%s", request_id, model_id, answer.tokens_used)
-            yield _sse("done", {**answer.as_dict(), "tokens_used_total": total, "token_limit": settings.device_token_limit})
+            logger.info(
+                "Chat stream ok request_id=%s model=%s answered_by=%s tokens=%s",
+                request_id,
+                model_id,
+                answered_by,
+                answer.tokens_used,
+            )
+            totals = {"tokens_used_total": total, "token_limit": settings.device_token_limit}
+            yield _sse("done", {**answer.as_dict(), "model_id": answered_by, **totals})
         except Exception as e:
             logger.exception("Chat stream failed request_id=%s model=%s", request_id, model_id)
             http = _llm_error_to_http(e)

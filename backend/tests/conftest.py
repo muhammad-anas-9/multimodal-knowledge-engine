@@ -61,6 +61,14 @@ sys.modules.update(
 )
 
 
+@pytest.fixture(autouse=True)
+def no_busy_models():
+    """Tests share one process, so forget which models failed in the last one."""
+    import fallback
+
+    fallback._resume_at.clear()
+
+
 @pytest.fixture()
 def app_module():
     import main

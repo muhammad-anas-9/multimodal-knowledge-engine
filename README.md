@@ -28,6 +28,12 @@ themselves, for names, codes and exact numbers. On Qdrant Cloud the model runs o
 Qdrant's side for free, which keeps the API small; anywhere else it runs locally
 (`EMBED_PROVIDER`).
 
+**Model switching:** Groq limits each model separately. When the chosen model is
+busy, down or out of its daily limit, the question goes to the next one in
+`FALLBACK_MODELS`, and a line under the answer says which model wrote it. The busy
+model is skipped until Groq says it's free again. If none can answer, the message
+says how long to wait.
+
 - **Backend:** FastAPI (`backend/`)
 - **Frontend:** Next.js + React + Tailwind (`frontend/`)
 - **Vector DB:** Qdrant (server, Qdrant Cloud, or embedded)
@@ -43,6 +49,7 @@ Browser ──▶ POST /api/session        device id + signed token (stored in l
         ──▶ POST /api/chat/stream    (or /api/chat) retrieve top-k chunks for this device only
                                      (by meaning and by keyword, merged)
                                      → one Groq call with numbered excerpts + recent history
+                                       (another model if the chosen one is busy)
                                      → answer streamed as SSE, then sources and token usage
         ──▶ POST /api/transcribe     voice question → text (nothing stored, not sent to chat yet)
         ──▶ GET  /api/documents/{id}/file                    original PDF, for its owner only
@@ -152,7 +159,8 @@ CI runs the same checks on every push and pull request
 ## Repository layout
 
 ```
-backend/    FastAPI app: main.py (routes), rag.py (prompting/retrieval), ingest.py (parsing),
+backend/    FastAPI app: main.py (routes), rag.py (prompting/retrieval),
+            fallback.py (model switching), ingest.py (parsing),
             vision.py (image descriptions), voice.py (speech to text), store.py (Qdrant search),
             embeddings.py (search by meaning), keywords.py (search by words), db.py (Postgres/SQLite),
             pdfs.py (original PDFs), evals/ (search quality test),
