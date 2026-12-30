@@ -30,10 +30,18 @@ export interface HistoryTurn {
   content: string;
 }
 
+export interface Comparison {
+  /** Names of the two documents, in the order of the table's columns. */
+  documents: string[];
+  /** What the comparison leaves out, if anything. */
+  note: string | null;
+}
+
 export interface ChatResponse {
   text: string;
   thought_process?: string | null;
   sources?: Source[];
+  comparison?: Comparison;
   tokens_used_this_turn: number;
   tokens_used_total?: number;
   token_limit?: number;
@@ -199,12 +207,14 @@ export async function streamChatMessage(
   useRag: boolean,
   history: HistoryTurn[],
   handlers: StreamHandlers = {},
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  /** Ids of two documents to compare. */
+  compare?: [string, string]
 ): Promise<ChatResponse> {
   const response = await deviceFetch("/api/chat/stream", {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-    body: JSON.stringify({ message, model_id: modelId, use_rag: useRag, history }),
+    body: JSON.stringify({ message, model_id: modelId, use_rag: useRag, history, compare }),
     signal,
   });
   if (!response.body) throw new ApiError("Streaming isn't supported by this browser.", 0);

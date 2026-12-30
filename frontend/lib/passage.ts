@@ -71,6 +71,9 @@ const words = (text: string) =>
     )
   )
 
+/** An amount or number of three digits or more. Years are too common to point at one place. */
+const isFigure = (word: string) => word.replace(/\P{N}/gu, '').length >= 3 && !/^(?:19|20)\d\d$/.test(word)
+
 /**
  * The parts of a passage that back a claim. Falls back to every part when none
  * stands out, for example when the answer is in another language.
@@ -92,6 +95,9 @@ export function relevantSegments(passage: string, claim: string): string[] {
   const best = Math.max(...scores)
   // Little of the claim appears in the passage, or no part has much of it.
   const known = [...weights.values()].filter((w) => w > 0).length
+  // An exact figure found in one place is enough by itself, even if the answer is in another language.
+  const exact = [...weights.keys()].some((word) => isFigure(word) && segmentWords.filter((set) => set.has(word)).length === 1)
+  if (exact) return segments.filter((_, i) => scores[i] >= best * 0.6)
   if (best === 0 || known < Math.min(2, claimWords.size) || best < total * 0.25) return segments
   return segments.filter((_, i) => scores[i] >= best * 0.6)
 }

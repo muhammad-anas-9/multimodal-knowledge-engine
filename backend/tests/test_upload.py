@@ -180,7 +180,7 @@ def test_pdf_figures_are_described_indexed_and_shown_as_sources(client, session,
         "openai/gpt-oss-20b",
         session["X-Device-Id"],
     )
-    messages, sources = prepared
+    messages, sources, _ = prepared
     figure_sources = [s for s in sources if s.figure_id]
     assert figure_sources and figure_sources[0].image.startswith("data:image/jpeg;base64,")
     assert figure_sources[0].as_dict()["kind"] == "figure"
