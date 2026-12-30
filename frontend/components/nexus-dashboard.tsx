@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react'
 import { CitedMarkdown, type OpenCitation } from '@/components/cited-markdown'
+import { DocumentOverviewCard, overviewOf, type DocumentOverview } from '@/components/document-overview'
 import { isPdf, PdfViewer, type CitationTarget } from '@/components/pdf-viewer'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
@@ -48,7 +49,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { SAMPLE_DOCUMENT, type KnowledgeBase } from '@/hooks/use-knowledge-base'
 import { useVoiceInput } from '@/hooks/use-voice-input'
-import { ApiError, checkReady, streamChatMessage, type HistoryTurn, type Source } from '@/lib/api'
+import { ApiError, checkReady, getUsage, streamChatMessage, type HistoryTurn, type Source } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
 interface Message {
@@ -60,6 +61,10 @@ interface Message {
   /** Set when another model answered because the chosen one could not. */
   modelSwitch?: { from: string; to: string }
   pending?: boolean
+  /** The user stopped this answer before it was finished. */
+  stopped?: boolean
+  /** Set on the card that introduces a new upload. It isn't part of the conversation. */
+  overview?: DocumentOverview
 }
 
 // How many earlier messages to send so follow-up questions have context.
@@ -469,6 +474,9 @@ export function ChatArea({
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const hasInitializedResetRef = useRef(false)
+  // Set while an answer is being written, so it can be stopped.
+  const answerRef = useRef<AbortController | null>(null)
+  const { addedDocument } = knowledgeBase
   // The text lands in the box, not in the chat, so mistakes can be fixed first.
   const voice = useVoiceInput(voiceMaxSeconds, (text) => {
     setInputValue((current) => (current.trim() ? `${current.trimEnd()} ${text}` : text))
@@ -512,9 +520,30 @@ export function ChatArea({
       hasInitializedResetRef.current = true
       return
     }
+    answerRef.current?.abort()
     setMessages([])
     setCitation(null)
   }, [resetSignal])
+
+  const refreshUsage = useCallback(
+    () =>
+      getUsage()
+        .then((usage) => setCurrentDeviceTokens(usage.tokens_used))
+        .catch((error) => console.error('Could not load usage:', error)),
+    [setCurrentDeviceTokens]
+  )
+
+  // Introduce a new upload with its summary and a few questions to ask.
+  useEffect(() => {
+    if (!addedDocument) return
+    void refreshUsage() // reading images and writing the summary used some tokens
+    const overview = overviewOf(addedDocument)
+    if (!overview) return
+    const id = `overview-${overview.docId}`
+    setMessages((prev) =>
+      prev.some((m) => m.id === id) ? prev : [...prev, { id, role: 'assistant', content: overview.summary, overview }]
+    )
+  }, [addedDocument, refreshUsage])
 
   const cancelVoice = voice.cancel
   useEffect(() => {
@@ -549,12 +578,14 @@ export function ChatArea({
 
     const userMessage = text.trim()
     const history: HistoryTurn[] = messages
-      .filter((m) => !m.pending && m.content)
+      .filter((m) => !m.pending && !m.overview && m.content)
       .slice(-HISTORY_MESSAGES)
       .map((m) => ({ role: m.role, content: m.content }))
     const assistantId = newId()
     let raw = ''
     let streamedThoughts = ''
+    const answer = new AbortController()
+    answerRef.current = answer
 
     setInputValue('')
     setError(null)
@@ -566,21 +597,28 @@ export function ChatArea({
     ])
 
     try {
-      const response = await streamChatMessage(userMessage, selectedModel, ragEnabled, history, {
-        onSources: (sources) => updateMessage(assistantId, () => ({ sources })),
-        onThought: (text) => {
-          streamedThoughts += text
-          updateMessage(assistantId, () => ({ thoughtProcess: streamedThoughts }))
+      const response = await streamChatMessage(
+        userMessage,
+        selectedModel,
+        ragEnabled,
+        history,
+        {
+          onSources: (sources) => updateMessage(assistantId, () => ({ sources })),
+          onThought: (text) => {
+            streamedThoughts += text
+            updateMessage(assistantId, () => ({ thoughtProcess: streamedThoughts }))
+          },
+          onDelta: (text) => {
+            raw += text
+            const { text: visible, thoughts } = splitThinking(raw)
+            updateMessage(assistantId, () => ({
+              content: visible,
+              thoughtProcess: thoughts || streamedThoughts || undefined,
+            }))
+          },
         },
-        onDelta: (text) => {
-          raw += text
-          const { text: visible, thoughts } = splitThinking(raw)
-          updateMessage(assistantId, () => ({
-            content: visible,
-            thoughtProcess: thoughts || streamedThoughts || undefined,
-          }))
-        },
-      })
+        answer.signal
+      )
 
       updateMessage(assistantId, () => ({
         content: response.text,
@@ -595,20 +633,35 @@ export function ChatArea({
       setCurrentDeviceTokens((prev) => response.tokens_used_total ?? prev + response.tokens_used_this_turn)
       if (response.token_limit) setTokenLimit(response.token_limit)
     } catch (err: unknown) {
+      if (answer.signal.aborted) {
+        // Stopped on purpose: keep what was written. The server counts it a moment later.
+        updateMessage(assistantId, () => ({ pending: false, stopped: true }))
+        setTimeout(() => void refreshUsage(), 1500)
+        return
+      }
       setMessages((prev) => prev.filter((m) => m.id !== assistantId || m.content))
       updateMessage(assistantId, () => ({ pending: false }))
       const message = errorMessage(err, 'Something went wrong. Please try again.')
       setError(message)
       if (err instanceof ApiError && err.status === 403) setCurrentDeviceTokens(tokenLimit)
     } finally {
+      answerRef.current = null
       setLoading(false)
       requestAnimationFrame(() => inputRef.current?.focus())
     }
   }
 
   const isLimitReached = currentDeviceTokens >= tokenLimit
-  const lastMessage = messages[messages.length - 1]
-  const waitingForFirstToken = loading && lastMessage?.pending && !lastMessage.content
+  // Not always the last message: an upload can finish while an answer is being written.
+  const pendingMessage = messages.find((m) => m.pending)
+  const waitingForFirstToken = loading && pendingMessage && !pendingMessage.content
+
+  const overviewHint = (docId: string) => {
+    if (knowledgeBase.documentsLoaded && !knowledgeBase.documents.some((d) => d.doc_id === docId)) {
+      return 'This document was removed, so its questions are turned off.'
+    }
+    return ragEnabled ? null : 'Turn on RAG mode to ask about this document.'
+  }
 
   return (
     <main className={cn('flex h-dvh flex-col md:ml-72', citation && 'xl:mr-[min(44rem,45vw)]')}>
@@ -667,6 +720,14 @@ export function ChatArea({
                     {msg.content}
                   </div>
                 </div>
+              ) : msg.overview ? (
+                <DocumentOverviewCard
+                  key={msg.id}
+                  overview={msg.overview}
+                  disabled={loading || isLimitReached}
+                  hint={overviewHint(msg.overview.docId)}
+                  onAsk={(question) => void handleSendMessage(question)}
+                />
               ) : msg.pending && !msg.content && !msg.thoughtProcess ? null : (
                 <div key={msg.id} className="flex justify-start">
                   <AssistantMessage message={msg} onOpenCitation={openCitation} />
@@ -674,7 +735,7 @@ export function ChatArea({
               )
             )}
 
-            {waitingForFirstToken && !lastMessage?.thoughtProcess && (
+            {waitingForFirstToken && !pendingMessage?.thoughtProcess && (
               <div className="flex justify-start">
                 <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
                   <Loader2 className="size-4 animate-spin" />
@@ -758,12 +819,13 @@ export function ChatArea({
             )}
             <Button
               size="icon"
-              onClick={() => void handleSendMessage()}
-              disabled={loading || isLimitReached || !inputValue.trim()}
+              onClick={() => (loading ? answerRef.current?.abort() : void handleSendMessage())}
+              disabled={!loading && (isLimitReached || !inputValue.trim())}
               className="size-9 shrink-0"
+              aria-label={loading ? 'Stop answer' : 'Send message'}
+              title={loading ? 'Stop answer' : undefined}
             >
-              {loading ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
-              <span className="sr-only">Send message</span>
+              {loading ? <Square className="size-4 fill-current" /> : <Send className="size-4" />}
             </Button>
           </div>
           <div role="status" className="text-center text-xs">
@@ -827,6 +889,7 @@ function AssistantMessage({ message, onOpenCitation }: { message: Message; onOpe
           {modelName(message.modelSwitch.from)} wasn&apos;t available, so {modelName(message.modelSwitch.to)} answered.
         </p>
       )}
+      {message.stopped && <p className="text-xs text-muted-foreground">You stopped this answer.</p>}
       {sources.length > 0 && !message.pending && (
         <Collapsible open={sourcesOpen} onOpenChange={setSourcesOpen}>
           <CollapsibleTrigger asChild>
@@ -886,7 +949,10 @@ function EmptyState({
   const hasSample = documents.some((doc) => doc.file_name === SAMPLE_DOCUMENT.fileName)
   const loadingSample = uploading && uploadingName === SAMPLE_DOCUMENT.fileName
   const needsDocument = ragEnabled && documents.length === 0
-  const prompts = !ragEnabled ? DIRECT_PROMPTS : hasSample ? SAMPLE_PROMPTS : DOCUMENT_PROMPTS
+  // Questions written for the newest documents, when there are any.
+  const ownQuestions = [...documents].reverse().flatMap((doc) => doc.questions ?? []).slice(0, 4)
+  const documentPrompts = hasSample ? SAMPLE_PROMPTS : ownQuestions.length > 0 ? ownQuestions : DOCUMENT_PROMPTS
+  const prompts = ragEnabled ? documentPrompts : DIRECT_PROMPTS
 
   return (
     <div className="flex min-h-full items-center justify-center">

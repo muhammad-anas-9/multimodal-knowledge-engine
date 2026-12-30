@@ -48,6 +48,10 @@ export interface IndexedDocument {
   created_at: number;
   /** Set when something was left out, such as images that couldn't be read. */
   note?: string | null;
+  /** Written after the upload. Missing when the free allowance was used up. */
+  summary?: string | null;
+  /** Questions the document can answer, in its own language. */
+  questions?: string[];
 }
 
 export interface UploadJob {
