@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import openai
 import pytest
+from llama_index.core.schema import Document
 
 import fallback
 import rag
@@ -189,3 +190,25 @@ def test_a_caller_can_limit_the_fallbacks():
     assert fallback.candidates(SMALL, fallbacks=(BIG, QWEN)) == [SMALL, BIG, QWEN]
     with pytest.raises(openai.APIConnectionError):
         fallback.call(BIG, ask, fallbacks=(BIG,))
+
+
+def test_comparisons_never_switch_to_the_small_model(client, session, app_module, groq):
+    device_id = session["X-Device-Id"]
+    for doc_id, text in {"old": "The rent is 845 euros.", "new": "The rent is 910 euros."}.items():
+        chunks = app_module._index_documents(device_id, doc_id, f"{doc_id}.pdf", [Document(text=text)])
+        app_module.app_db.add_document(device_id, doc_id, f"{doc_id}.pdf", doc_id, chunks)
+    body = {"message": "Compare them", "model_id": BIG, "use_rag": True, "compare": ["old", "new"]}
+
+    groq.problems[BIG] = BUSY
+    answer = client.post("/api/chat", headers=session, json=body).json()
+    assert answer["model_id"] == QWEN
+    assert answer["comparison"]["documents"] == ["old.pdf", "new.pdf"]
+    assert QWEN in groq.prompts[-1]
+
+    groq.problems[QWEN] = BUSY
+    assert client.post("/api/chat", headers=session, json=body).status_code == 429
+    assert '"status": 429' in client.post("/api/chat/stream", headers=session, json=body).text
+    assert SMALL not in groq.asked
+    # Picked by hand, it still answers.
+    answer = client.post("/api/chat", headers=session, json={**body, "model_id": SMALL}).json()
+    assert answer["model_id"] == SMALL

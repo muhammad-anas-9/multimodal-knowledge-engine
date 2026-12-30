@@ -105,7 +105,15 @@ class Passage:
 
 
 @dataclass
+class StoredPassage:
+    id: str
+    text: str
+    metadata: dict[str, Any]
+
+
+@dataclass
 class Hit:
+    id: str
     text: str
     metadata: dict[str, Any]
     similarity: Optional[float]  # None when only the keyword search found it
@@ -130,9 +138,35 @@ def add_passages(client: QdrantClient, embedder: Any, passages: Iterable[Passage
         )
 
 
-def search(client: QdrantClient, embedder: Any, device_id: str, query: str, limit: int) -> list[Hit]:
-    """The best passages by meaning and by words, merged."""
-    mine = _filter(device_id)
+def passages(client: QdrantClient, device_id: str, doc_id: str, limit: int) -> list[StoredPassage]:
+    """Every passage of one document, up to the limit, in no particular order."""
+    found: list[StoredPassage] = []
+    offset = None
+    while len(found) < limit:
+        points, offset = client.scroll(
+            COLLECTION, scroll_filter=_filter(device_id, doc_id), limit=min(256, limit - len(found)), offset=offset
+        )
+        for point in points:
+            payload = dict(point.payload or {})
+            found.append(StoredPassage(str(point.id), payload.pop("text", ""), payload))
+        if offset is None:
+            break
+    return found
+
+
+def meanings(client: QdrantClient, ids: Sequence[str]) -> dict[str, list[float]]:
+    """The stored meaning vectors of these passages, so nothing is embedded again."""
+    if not ids:
+        return {}
+    points = client.retrieve(COLLECTION, ids=list(ids), with_payload=False, with_vectors=[MEANING])
+    return {str(p.id): p.vector[MEANING] for p in points}
+
+
+def search(
+    client: QdrantClient, embedder: Any, device_id: str, query: str, limit: int, doc_id: Optional[str] = None
+) -> list[Hit]:
+    """The best passages by meaning and by words, merged. Optionally from one document only."""
+    mine = _filter(device_id, doc_id)
     common = {"filter": mine, "limit": limit, "with_payload": True}
     words = keywords.query_vector(query)
     by_words = models.QueryRequest(
@@ -167,5 +201,5 @@ def _merge(by_meaning: Sequence[Any], by_words: Sequence[Any]) -> list[Hit]:
     hits = []
     for point_id in sorted(scores, key=scores.__getitem__, reverse=True):
         payload = dict(points[point_id].payload or {})
-        hits.append(Hit(text=payload.pop("text", ""), metadata=payload, similarity=similarity.get(point_id)))
+        hits.append(Hit(id=str(point_id), text=payload.pop("text", ""), metadata=payload, similarity=similarity.get(point_id)))
     return hits

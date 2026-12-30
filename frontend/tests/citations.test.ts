@@ -60,3 +60,11 @@ test('each marker in a sentence gets its own claim', () => {
   assert.match(claims[1], /^, and three cafés are planned$/)
   assert.match(claims[2], /three cafés are planned$/)
 })
+
+test('in a comparison table, each side has its own claim', () => {
+  const cell = (value: string) => ({ type: 'tableCell', children: [{ type: 'text', value }] })
+  const tree = { type: 'root', children: [{ type: 'tableRow', children: [cell('Rent'), cell('845 € [1]'), cell('910 € [2]')] }] }
+  remarkCitations({ sourceIds: ids })(tree)
+  const claims = tree.children[0].children.flatMap((c) => (c.children as any[]).flatMap((n) => n.data?.hProperties.dataClaim ?? []))
+  assert.deepEqual(claims, ['Rent 845 €', 'Rent 910 €'])
+})

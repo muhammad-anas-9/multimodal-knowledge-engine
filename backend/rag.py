@@ -68,7 +68,7 @@ NOT_FOUND_MESSAGE = (
 # Prompts
 # ---------------------------------------------------------------------------
 
-_IDENTITY = """\
+IDENTITY = """\
 You are the Multimodal RAG Assistant, an app built by Anas for chatting with documents. You run on the model {model_id}. \
 If asked who made you or what you are, say that, and never name another maker or model."""
 
@@ -103,7 +103,7 @@ Answer from your own knowledge. You can't see the user's documents in this mode.
 
 def build_system_prompt(model_id: str, use_rag: bool) -> str:
     rules = _RAG_RULES if use_rag else _CHAT_RULES
-    return f"{_IDENTITY.format(model_id=model_id)}\n\n{rules}\n\n{_STYLE_RULES}"
+    return f"{IDENTITY.format(model_id=model_id)}\n\n{rules}\n\n{_STYLE_RULES}"
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +230,7 @@ class RetrievedContext:
     sources: list[Source] = field(default_factory=list)
 
 
-def _page_of(metadata: dict[str, Any]) -> Optional[int]:
+def page_of(metadata: dict[str, Any]) -> Optional[int]:
     for key in ("page", "page_label", "page_number"):
         value = metadata.get(key)
         if value is None:
@@ -260,7 +260,7 @@ def build_context(nodes: Iterable[Any]) -> RetrievedContext:
             passage=text[:SOURCE_PASSAGE_CHARS] if len(text) > SOURCE_PREVIEW_CHARS else None,
             score=score,
             file_name=metadata.get("file_name"),
-            page=_page_of(metadata),
+            page=page_of(metadata),
             doc_id=metadata.get("kb_doc_id"),
             figure_id=metadata.get("figure_id"),
         )
