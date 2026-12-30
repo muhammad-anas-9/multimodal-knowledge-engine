@@ -184,3 +184,17 @@ def test_abbreviations_and_dates_stay_in_one_piece():
     text = "Der Kellerraum Nr. K-12 gehört dazu. Das Mietverhältnis beginnt am 1. April 2025. Es ist unbefristet."
     assert [u.text for u in compare.split_units(text)][0] == "Der Kellerraum Nr. K-12 gehört dazu."
     assert not any(u.text.startswith("April") for u in compare.split_units(text))
+
+
+def test_new_clause_numbers_are_ignored_however_the_heading_is_written():
+    keys = {compare.split_units(line)[0].key for line in ("### ***§ 8 Subletting***", "## 7. Subletting", "**§ 9 Subletting**")}
+    assert keys == {"subletting"}
+    assert not compare.split_units("The **rent** is due on the **third**")[0].heading
+
+
+def test_numbered_names_put_the_older_document_first():
+    request = compare.detect("What changed?", _docs("lease_2026.pdf", "lease_2025.pdf"))
+    assert [d.file_name for d in request.documents] == ["lease_2025.pdf", "lease_2026.pdf"]
+    # Otherwise the order of upload decides.
+    request = compare.detect("What changed?", _docs("offer.pdf", "contract.pdf"))
+    assert [d.file_name for d in request.documents] == ["offer.pdf", "contract.pdf"]
